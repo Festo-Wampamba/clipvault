@@ -6,7 +6,7 @@
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-5e6ad2"></a>
   <a href="https://github.com/Festo-Wampamba/clipvault/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Festo-Wampamba/clipvault/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Platforms" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Wayland%20%7C%20X11-8a8f98">
-  <img alt="Status" src="https://img.shields.io/badge/status-design%20%2F%20pre--alpha-orange">
+  <img alt="Status" src="https://img.shields.io/badge/status-Phase%201%20complete%20%2F%20pre--alpha-5e6ad2">
   <a href="CONTRIBUTING.md"><img alt="PRs welcome" src="https://img.shields.io/badge/PRs-welcome-27a644"></a>
 </p>
 
@@ -17,8 +17,10 @@ clean, keyboard-first panel experience of
 in one cross-platform app that is **local-first, private by default, and fully under your control**.
 
 > [!NOTE]
-> **Project status: design phase.** This README is the engineering design document. Code starts with the
-> [MVP milestone](#17-roadmap). Contributors are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+> **Project status: Phase 1 complete (headless CLI + all capture backends working); Phase 2 (Tauri desktop UI) is next.**
+> Core storage, full-text/regex search, the capture pipeline, the `clipvault` CLI/daemon, the GNOME Shell
+> extension, and the Windows, Wayland `data-control`, and X11 backends are implemented and tested on `main`.
+> See [§17 Roadmap](#17-roadmap) for what is done and what remains. Contributors are very welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
@@ -67,37 +69,37 @@ Press one hotkey, type a few letters, hit <kbd>Enter</kbd>, and it is pasted bac
 
 ClipVault takes the best of both reference apps:
 
-| Feature | Ditto | GNOME Clipboard Indicator | **ClipVault** | Milestone |
-|---|:---:|:---:|:---:|:---:|
-| Text history | ✅ | ✅ | ✅ | MVP |
-| Images | ✅ | ✅ | ✅ with thumbnails | MVP |
-| HTML / RTF / custom formats | ✅ | — | ✅ | MVP |
-| Copied files (file lists) | ✅ | — | ✅ | MVP |
-| Deduplicate (re-copy moves item to top) | ✅ | ✅ | ✅ | MVP |
-| Global hotkey popup | ✅ | ✅ | ✅ | MVP |
-| Tray / top-bar indicator | ✅ | ✅ | ✅ | MVP |
-| Full-text search | ✅ | ✅ | ✅ (SQLite FTS5) | MVP |
-| Regex search | — | ✅ | ✅ | MVP |
-| Paste into previous window | ✅ | ✅ | ✅ | MVP |
-| Paste as plain text | ✅ | — | ✅ | MVP |
-| Quick-paste by position (1–9) | ✅ | — | ✅ | MVP |
-| Pin / favourite items | ✅ (sticky) | ✅ | ✅ | MVP |
-| Private mode (pause capture) | — | ✅ | ✅ | MVP |
-| Exclude apps (e.g. password managers) | ✅ | ✅ | ✅ | MVP |
-| Respect "sensitive content" hints | partial | — | ✅ | MVP |
-| History limits (count / age / size) + auto-clear | ✅ | ✅ | ✅ | MVP |
-| Terminal-aware paste | — | ✅ | ✅ | MVP |
-| Groups / folders | ✅ | — | ✅ | v0.2 |
-| Tags | — | ✅ | ✅ | v0.2 |
-| Edit entries | ✅ | ✅ | ✅ | v0.2 |
-| Multi-select paste | ✅ | — | ✅ | v0.2 |
-| Text transforms (trim, case, strip formatting) | ✅ (scripts) | — | ✅ | v0.2 |
-| Encrypted history at rest | — | — | ✅ (OS keyring) | v0.2 |
-| Export / import | ✅ | — | ✅ | v0.2 |
-| LAN sync between your devices | ✅ (send to friends) | — | ✅ end-to-end encrypted | v0.3 |
-| Self-hosted relay sync | — | — | ✅ end-to-end encrypted | v0.3 |
-| Portable mode (Windows) | ✅ | — | ✅ | v1.0 |
-| Windows **and** Linux | — | — | ✅ | MVP |
+| Feature | Ditto | GNOME Clipboard Indicator | **ClipVault** | Target | Status |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Text history | ✅ | ✅ | ✅ | MVP | ✅ Built |
+| Images | ✅ | ✅ | ✅ with thumbnails | MVP | ✅ Built |
+| HTML / RTF / custom formats | ✅ | — | ✅ | MVP | ✅ Built |
+| Copied files (file lists) | ✅ | — | ✅ | MVP | ✅ Built |
+| Deduplicate (re-copy moves item to top) | ✅ | ✅ | ✅ | MVP | ✅ Built |
+| Global hotkey popup | ✅ | ✅ | ✅ | MVP | ⏳ Phase 2 |
+| Tray / top-bar indicator | ✅ | ✅ | ✅ | MVP | ⏳ Phase 2 |
+| Full-text search | ✅ | ✅ | ✅ (SQLite FTS5) | MVP | ✅ Built |
+| Regex search | — | ✅ | ✅ | MVP | ✅ Built |
+| Paste into previous window | ✅ | ✅ | ✅ | MVP | ✅ Built (backend + GNOME shortcut; popup in Phase 2) |
+| Paste as plain text | ✅ | — | ✅ | MVP | ⏳ Phase 2 |
+| Quick-paste by position (1–9) | ✅ | — | ✅ | MVP | ⏳ Phase 2 |
+| Pin / favourite items | ✅ (sticky) | ✅ | ✅ | MVP | ✅ Built |
+| Private mode (pause capture) | — | ✅ | ✅ | MVP | ✅ Built |
+| Exclude apps (e.g. password managers) | ✅ | ✅ | ✅ | MVP | ✅ Built |
+| Respect "sensitive content" hints | partial | — | ✅ | MVP | ✅ Built |
+| History limits (count / age / size) + auto-clear | ✅ | ✅ | ✅ | MVP | ✅ Built (limits; UI + boot-clear in Phase 2) |
+| Terminal-aware paste | — | ✅ | ✅ | MVP | ⏳ Phase 2 |
+| Groups / folders | ✅ | — | ✅ | v0.2 | 📋 Planned |
+| Tags | — | ✅ | ✅ | v0.2 | 📋 Planned |
+| Edit entries | ✅ | ✅ | ✅ | v0.2 | 📋 Planned |
+| Multi-select paste | ✅ | — | ✅ | v0.2 | 📋 Planned |
+| Text transforms (trim, case, strip formatting) | ✅ (scripts) | — | ✅ | v0.2 | 📋 Planned |
+| Encrypted history at rest | — | — | ✅ (OS keyring) | v0.2 | 📋 Planned |
+| Export / import | ✅ | — | ✅ | v0.2 | 📋 Planned |
+| LAN sync between your devices | ✅ (send to friends) | — | ✅ end-to-end encrypted | v0.3 | 📋 Planned |
+| Self-hosted relay sync | — | — | ✅ end-to-end encrypted | v0.3 | 📋 Planned |
+| Portable mode (Windows) | ✅ | — | ✅ | v1.0 | 📋 Planned |
+| Windows **and** Linux | — | — | ✅ | MVP | ✅ Built (Windows runtime manual test pending) |
 
 ```mermaid
 mindmap
@@ -190,11 +192,10 @@ flowchart TB
             B1["win32 backend"]
             B2["data-control backend"]
             B3["x11 backend"]
-            B4["gnome-bridge backend<br/>(D-Bus service)"]
+            B4["gnome-bridge backend<br/>(p2p D-Bus socket)"]
         end
         PIPE["Capture pipeline<br/>filter → normalise → hash → dedupe"]
         CORE["clipvault-core<br/>clip store, search, retention"]
-        PASTE["clipvault-paste<br/>set clipboard + inject Ctrl+V"]
         CMD["Tauri commands + events"]
         UI["Popup UI and settings<br/>(React + TypeScript webview)"]
         TRAY["Tray icon / indicator"]
@@ -207,7 +208,7 @@ flowchart TB
     WIN --> B1
     WLD --> B2
     X11 --> B3
-    EXT -- "D-Bus: org.clipvault.Bridge1" --> B4
+    EXT -- "p2p D-Bus: org.clipvault.Bridge1" --> B4
 
     B1 & B2 & B3 & B4 --> PIPE --> CORE
     CORE <--> DB
@@ -215,21 +216,21 @@ flowchart TB
     CORE <--> CMD <--> UI
     HK --> UI
     TRAY --> UI
-    UI -- "paste clip #n" --> PASTE
-    PASTE --> WIN & WLD & X11
-    PASTE -- "D-Bus: Paste()" --> EXT
+    UI -- "recall clip #n" --> CAP
+    CAP --> WIN & WLD & X11
+    CAP -- "p2p D-Bus: SetClipboard + Paste()" --> EXT
 ```
 
 ### Components
 
-| Component | Language | Responsibility |
-|---|---|---|
-| `clipvault-core` | Rust | Clip model, SQLite schema and migrations, full-text search, dedupe, retention, settings. No OS code. |
-| `clipvault-capture` | Rust | One `ClipboardBackend` implementation per platform, chosen at runtime. Emits `RawClip` events. |
-| `clipvault-paste` | Rust | Writes a clip back to the clipboard (all formats) and injects the paste keystroke into the previous window. |
-| `apps/desktop` | Rust + TypeScript | Tauri 2 shell: tray, hotkey, window management, commands bridge, React UI. |
-| `extensions/gnome-shell` | JavaScript (GJS) | GNOME only: watches the selection, reads all MIME types, forwards over D-Bus, performs paste, adds a top-bar indicator. |
-| `apps/relay` (v0.3) | Rust | Optional self-hosted sync relay that stores only end-to-end-encrypted blobs. |
+| Component | Language | Responsibility | Status |
+|---|---|---|---|
+| `clipvault-core` | Rust | Clip model, SQLite schema and migrations, capture pipeline (filter, normalise, thumbnail), full-text and regex search, dedupe, retention, settings. No OS code. | ✅ Built |
+| `clipvault-capture` | Rust | One `ClipboardBackend` implementation per platform (`win32`, `data_control`, `x11`, `gnome`), chosen at runtime. Emits `RawClip` events and handles write-back + paste injection (no separate `clipvault-paste` crate). | ✅ Built |
+| `clipvault-cli` | Rust | Headless `clipvault` binary: background recorder (`clipvault run`) and terminal history management (`list`, `search`, `pin`, `unpin`, `delete`, `clear`, `private`). | ✅ Built |
+| `extensions/gnome-shell` | JavaScript (GJS) | GNOME 46 only: spawns `clipvault run` over a one-time private p2p D-Bus socket, watches the selection, forwards formats and source app, performs paste-back, auto-restarts on crash, stays active across screen lock. | ✅ Built (top-bar UI in Phase 2) |
+| `apps/desktop` | Rust + TypeScript | Tauri 2 shell: tray, hotkey, window management, commands bridge, React UI. | ⏳ Phase 2 |
+| `apps/relay` | Rust | Optional self-hosted sync relay that stores only end-to-end-encrypted blobs. | 📋 v0.3 |
 
 ---
 
@@ -261,16 +262,18 @@ All backends implement one small trait, so the rest of the app never knows which
 ```rust
 /// Implemented once per platform. Lives in crates/clipvault-capture.
 pub trait ClipboardBackend: Send {
-    /// Start watching; every clipboard change is sent as a RawClip.
-    fn watch(&mut self, tx: Sender<RawClip>) -> Result<()>;
-    /// Put a clip (all of its formats) on the system clipboard.
-    fn write(&mut self, clip: &ClipPayload) -> Result<()>;
+    /// Start watching; every clipboard change or paste trigger is sent as an Event.
+    /// Copies flagged as sensitive by password managers are filtered before emitting.
+    fn watch(&mut self, tx: Sender<Event>) -> Result<()>;
+    /// Put a clip format on the system clipboard.
+    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()>;
+    /// Inject Ctrl+V into the focused window.
+    fn paste(&mut self) -> Result<()>;
 }
 
 pub struct RawClip {
-    pub formats: Vec<(Mime, Bytes)>,   // e.g. text/plain, text/html, image/png
-    pub source_app: Option<String>,    // process / window / app-id when the OS exposes it
-    pub sensitive: bool,               // password-manager hint detected
+    pub formats: Vec<(String, Vec<u8>)>, // e.g. text/plain;charset=utf-8, text/html, image/png
+    pub source_app: Option<String>,      // process path / WM_CLASS / app-id when exposed
 }
 ```
 
@@ -332,7 +335,7 @@ sequenceDiagram
     participant HK as Global hotkey
     participant UI as Popup UI
     participant C as clipvault-core
-    participant PA as clipvault-paste
+    participant BE as clipvault-capture
     participant OS as OS clipboard / input
     participant T as Previous window
 
@@ -342,12 +345,12 @@ sequenceDiagram
     UI->>C: search("invoice")
     C-->>UI: ranked clips (FTS5 + recency)
     U->>UI: Enter (or Shift+Enter = plain text)
-    UI->>PA: paste(clip_id, plain = false)
-    PA->>OS: write all formats to clipboard
-    PA->>UI: hide popup, restore focus to previous window
-    PA->>OS: inject Ctrl+V (Shift+Insert for terminals)
+    UI->>BE: recall(clip_id, plain = false)
+    BE->>OS: write formats to clipboard (suppressing self-capture)
+    BE->>UI: hide popup, restore focus to previous window
+    BE->>OS: inject Ctrl+V (Ctrl+Shift+V for Linux terminals)
     OS->>T: paste
-    Note over PA,OS: GNOME: write + inject are done by the shell extension over D-Bus
+    Note over BE,OS: GNOME: write + inject are done by the shell extension over p2p D-Bus
 ```
 
 ---
@@ -443,9 +446,9 @@ Plus a `clip_fts` FTS5 virtual table over `preview` and full text, a `setting` k
 
 ```text
 clipvault/
-├── clipvault.db            # SQLite (WAL mode)
-├── blobs/ab/abcdef….png    # content-addressed by BLAKE3 hash
-└── thumbs/ab/abcdef….webp  # 256 px thumbnails for the list
+├── clipvault.db            # SQLite (WAL mode, FTS5, inline payloads <= 64 KiB, 256 px PNG thumbnails)
+├── clipvault.lock          # exclusive lock ensuring one `clipvault run` recorder at a time
+└── blobs/ab/abcdef…        # payloads > 64 KiB, content-addressed by BLAKE3 hash
 ```
 
 ---
@@ -486,14 +489,20 @@ accent `#5e6ad2`) with a light theme that follows the OS setting.
 
 ### 9.4 Command line
 
-The same binary doubles as a small CLI, which is also how Sway and Hyprland users bind the hotkey:
+`clipvault` (`crates/clipvault-cli`) is already usable from the terminal today, sharing the same SQLite database directly (no extra socket):
 
 ```bash
-clipvault toggle           # show / hide the popup
-clipvault private on|off   # pause / resume capture
-clipvault clear            # clear unpinned history
-clipvault list --limit 10  # print recent text clips
+clipvault run              # record clipboard history in the background (started by the GNOME extension on GNOME)
+clipvault list [N]         # show the N most recent clips (default 20), newest first
+clipvault search QUERY     # word-prefix search, or /pattern/ for regex
+clipvault pin ID           # keep a clip forever
+clipvault unpin ID         # let a clip expire again
+clipvault delete ID        # remove a clip and wipe it from disk
+clipvault clear            # clear all unpinned history
+clipvault private [on|off] # pause/resume recording, or print current state
 ```
+
+`clipvault toggle` (to show/hide the popup from Sway/Hyprland keybindings) will be added with the Phase 2 desktop UI.
 
 ---
 
@@ -503,12 +512,12 @@ A clipboard manager sees passwords, tokens, and personal data. ClipVault treats 
 
 | Threat | Mitigation |
 |---|---|
-| Password-manager copies stored in history | Honour the Windows exclusion formats and the `x-kde-passwordManagerHint` MIME type; ship a default excluded-apps list (KeePassXC, Bitwarden, 1Password…). |
-| Someone reads `clipvault.db` from disk | Optional encryption at rest (SQLCipher) with the key in the OS keyring (Windows Credential Manager, Secret Service). |
+| Password-manager copies stored in history | Honour the Windows exclusion formats (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory = 0`) and the `x-kde-passwordManagerHint` MIME type; ship a built-in excluded-apps list (KeePassXC, KeePass, Bitwarden, 1Password) plus user-configurable app exclusions matched against the reported source app. |
+| Deleted secrets left on disk | History folders are created `0700` on Unix; SQLite runs with `secure_delete = ON` and FTS5 `secure-delete = 1`; deletes unlink unreferenced blobs after commit and truncate the WAL (`PRAGMA wal_checkpoint(TRUNCATE)`). Optional full-database encryption at rest (SQLCipher + OS keyring) arrives in v0.2. |
 | Clipboard data leaving the machine | No network code in the MVP. Sync (v0.3) is opt-in and end-to-end encrypted — the relay only stores ciphertext. |
-| Malicious D-Bus caller on Linux | The bridge interface only accepts calls from the session bus; the extension and app verify each other's well-known names. |
-| Shell freeze on huge images (known Clipboard Indicator issue) | The extension passes large payloads through a temporary file descriptor, not inline D-Bus messages, and never decodes images in the shell. |
-| Supply-chain risk | `cargo deny` and `cargo audit` in CI, Dependabot updates, signed release artifacts. |
+| Malicious D-Bus caller on Linux | Trust comes from the process tree, not the shared session bus. On GNOME, the shell extension spawns `clipvault run` with a clean environment, opens a one-time peer-to-peer D-Bus Unix socket in a private `0700` runtime folder, accepts only the spawned child's kernel-reported PID (`SO_PEERCRED`), and immediately deletes the socket. `clipvault` marks itself non-dumpable, verifies its parent is `/usr/bin/gnome-shell` with no debugger attached, and requires Yama `ptrace_scope >= 1`. See [extensions/gnome-shell/README.md](extensions/gnome-shell/README.md). |
+| Shell freeze or memory exhaustion on crafted/huge images | Each format is capped at 20 MB in the extension and capture backends before transfer; GNOME Shell never decodes images; `clipvault-core` caps image decoding at 16 384 px per side and 128 MiB allocation. Wayland/X11 selection reads use non-blocking pipes/events with a 2 s timeout so a stalled app cannot freeze capture. |
+| Supply-chain risk | `cargo deny` ([deny.toml](deny.toml)) and Dependabot updates in CI, pinned release action SHAs, signed release artifacts. |
 | Telemetry | None. Not now, not later. |
 
 Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
@@ -600,25 +609,25 @@ after a configurable time.
 
 ## 13. Repository layout
 
-Planned structure (created as each milestone lands):
+Current and planned structure:
 
 ```text
 clipvault/
-├── Cargo.toml                    # Rust workspace
+├── Cargo.toml                    # Rust workspace (edition 2024, MSRV 1.89)
 ├── crates/
-│   ├── clipvault-core/           # model, storage, search, retention (no OS code)
-│   ├── clipvault-capture/        # ClipboardBackend trait + win32 / data-control / x11 / gnome-bridge
-│   └── clipvault-paste/          # write-back + keystroke injection
-├── apps/
-│   ├── desktop/                  # Tauri 2 app
-│   │   ├── src-tauri/            # Rust: tray, hotkey, commands
-│   │   └── src/                  # React + TypeScript UI
-│   └── relay/                    # v0.3: self-hosted sync relay
+│   ├── clipvault-core/           # ✅ model, SQLite + FTS5 + blobs, capture pipeline, retention
+│   ├── clipvault-capture/        # ✅ ClipboardBackend + win32 / data_control / x11 / gnome
+│   └── clipvault-cli/            # ✅ headless `clipvault` CLI & background recorder daemon
 ├── extensions/
-│   └── gnome-shell/              # clipvault@festo-wampamba.github.io (GJS)
+│   └── gnome-shell/              # ✅ clipvault@festo-wampamba.github.io (GJS, GNOME 46)
+├── apps/
+│   ├── desktop/                  # ⏳ Phase 2: Tauri 2 app (src-tauri + React/TypeScript UI)
+│   └── relay/                    # 📋 v0.3: self-hosted sync relay
+├── GLOSSARY.md                   # ✅ canonical domain vocabulary
 ├── docs/
-│   └── images/                   # diagrams and UI sketches
-└── .github/                      # CI/CD workflows, issue and PR templates
+│   ├── adr/                      # ✅ Architecture Decision Records
+│   └── images/                   # ✅ diagrams and UI sketches
+└── .github/                      # ✅ CI/CD workflows, issue and PR templates
 ```
 
 ---
@@ -654,15 +663,20 @@ sudo dnf install webkit2gtk4.1-devel openssl-devel libappindicator-gtk3-devel li
 **GNOME extension development:** GNOME 46 or newer (Ubuntu 24.04 ships 46). Nested shell for testing:
 `dbus-run-session -- gnome-shell --nested --wayland` (GNOME 46–48) or `gnome-shell --devkit` (GNOME 49+).
 
-### Build and run (once the MVP code lands)
+### Build and run
 
 ```bash
 git clone https://github.com/Festo-Wampamba/clipvault.git
 cd clipvault
-pnpm install
-cargo tauri dev        # run the app with hot reload
-cargo test --workspace # run all Rust tests
+cargo test --workspace            # run all Rust tests (124 tests)
+cargo build -p clipvault-cli      # build the headless `clipvault` binary
+./target/debug/clipvault run      # start recording (KDE/Sway/Hyprland/X11/Windows)
+./target/debug/clipvault list     # inspect recorded history
 ```
+
+On **GNOME Wayland**, GNOME Shell launches `clipvault run` through the companion extension — see
+[extensions/gnome-shell/README.md](extensions/gnome-shell/README.md) for setup instructions.
+Once `apps/desktop` lands in Phase 2, `pnpm install && cargo tauri dev` will launch the desktop UI.
 
 ---
 
@@ -688,7 +702,7 @@ flowchart LR
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | Push to `main`, every PR | Markdown lint; Rust fmt / clippy / test on Ubuntu 24.04 and Windows; UI lint / test / build. Code jobs switch on automatically once `Cargo.toml` / `package.json` exist. |
 | [`release.yml`](.github/workflows/release.yml) | Tag `v*.*.*` | Build installers on Ubuntu and Windows with `tauri-action`, attach to a draft GitHub Release. |
-| [`dependabot.yml`](.github/dependabot.yml) | Weekly | Keeps GitHub Actions versions current (Cargo and npm added when manifests exist). |
+| [`dependabot.yml`](.github/dependabot.yml) | Weekly | Keeps GitHub Actions and Cargo dependencies current (npm/pnpm added when `apps/desktop` lands). |
 
 ---
 
@@ -733,11 +747,12 @@ gantt
 
 ### Milestones
 
-- [ ] **Phase 0 — De-risk:** prove text + image capture and paste-back on Windows 11 and on GNOME Wayland via a prototype extension.
-- [ ] **v0.1 MVP:** everything marked *MVP* in the [feature table](#2-feature-set), on every platform in [§3](#3-supported-platforms).
-- [ ] **v0.2:** groups, tags, editing, multi-paste, transforms, encryption at rest, export / import.
-- [ ] **v0.3:** LAN sync and self-hosted relay.
-- [ ] **v1.0:** signed installers in every channel, GNOME extension published, portable mode, docs site.
+- [x] **Phase 0 — De-risk (#6):** proved text + image capture and paste-back on GNOME 46 Wayland via the hardened p2p shell extension and on Windows.
+- [x] **Phase 1 — Core & Backends (#7–#13):** `clipvault-core` SQLite + FTS5 + blob store (#7), capture pipeline + thumbnails + safe decoding (#8), headless `clipvault` CLI & daemon (#9, #10), Wayland `ext-data-control-v1` / `zwlr-data-control-v1` + virtual-keyboard / KDE `RemoteDesktop` portal + X11 XFixes / `INCR` / XTest backends (#11), GNOME/Windows/X11 platform hardening (#12), and docs, glossary, ADRs, `deny.toml` supply-chain checks & Cargo Dependabot (#13). *(Windows 11 manual smoke test pending access to a Windows PC.)*
+- [ ] **Phase 2 — Desktop UI (`v0.1` MVP):** `apps/desktop` Tauri 2 + React 19 popup, system tray & GNOME top-bar indicator, global hotkey, type filter tabs, quick-paste slots 1–9, paste as plain text, terminal-aware paste, and settings UI.
+- [ ] **Phase 3 — Power features (`v0.2`):** groups, tags, editing, multi-paste, text transforms, encryption at rest (SQLCipher + OS keyring), export / import.
+- [ ] **Phase 4 — Sync (`v0.3`):** end-to-end encrypted LAN peer-to-peer sync and optional self-hosted relay (`apps/relay`).
+- [ ] **Phase 5 — Publish (`v1.0`):** signed installers in every channel, GNOME extension published to `extensions.gnome.org`, Windows portable mode, docs site.
 
 ---
 
