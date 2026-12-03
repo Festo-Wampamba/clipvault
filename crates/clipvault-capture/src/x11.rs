@@ -213,7 +213,9 @@ struct Atoms {
     timestamp: Atom,
     multiple: Atom,
     incr: Atom,
-    property: Atom,
+    /// Rotated per `convert_selection` so a late `SelectionNotify` from a superseded owner
+    /// cannot be mistaken for the current owner's reply.
+    properties: [Atom; 8],
     sensitive: Atom,
     known: Vec<(Atom, &'static str)>,
 }
@@ -225,7 +227,9 @@ impl Atoms {
         let timestamp = conn.intern_atom(false, b"TIMESTAMP")?;
         let multiple = conn.intern_atom(false, b"MULTIPLE")?;
         let incr = conn.intern_atom(false, b"INCR")?;
-        let property = conn.intern_atom(false, b"CLIPVAULT_SELECTION")?;
+        let prop_cookies: Vec<_> = (0..8)
+            .map(|i| conn.intern_atom(false, format!("CLIPVAULT_SELECTION_{i}").as_bytes()))
+            .collect::<std::result::Result<_, _>>()?;
         let sensitive = conn.intern_atom(false, SENSITIVE_HINT.as_bytes())?;
 
         let mut names: Vec<&'static str> = Vec::new();
@@ -248,16 +252,27 @@ impl Atoms {
             known.push((cookie.reply()?.atom, name));
         }
 
+        let mut properties = [0; 8];
+        for (slot, cookie) in properties.iter_mut().zip(prop_cookies) {
+            *slot = cookie.reply()?.atom;
+        }
+
         Ok(Self {
             clipboard: clipboard.reply()?.atom,
             targets: targets.reply()?.atom,
             timestamp: timestamp.reply()?.atom,
             multiple: multiple.reply()?.atom,
             incr: incr.reply()?.atom,
-            property: property.reply()?.atom,
+            properties,
             sensitive: sensitive.reply()?.atom,
             known,
         })
+    }
+
+    fn next_property(&self, slot: &mut usize) -> Atom {
+        let prop = self.properties[*slot % self.properties.len()];
+        *slot = slot.wrapping_add(1);
+        prop
     }
 
     fn name_of(&self, atom: Atom) -> Option<&'static str> {
@@ -313,6 +328,7 @@ fn run_watch_loop(
     timeout: Duration,
 ) {
     let mut pending_owner: Option<Window> = None;
+    let mut prop_slot = 0usize;
     loop {
         let selection_owner = match pending_owner.take() {
             Some(owner) => owner,
@@ -336,7 +352,7 @@ fn run_watch_loop(
         let source_app = (selection_owner != owner_win)
             .then(|| source_app_of(&conn, selection_owner))
             .flatten();
-        match read_selection(&conn, win, &atoms, source_app, timeout) {
+        match read_selection(&conn, win, &atoms, &mut prop_slot, source_app, timeout) {
             Ok(ReadStep::Done(Some(clip))) => {
                 if tx.send(Event::Clip(clip)).is_err() {
                     break;
@@ -379,10 +395,11 @@ fn read_selection(
     conn: &RustConnection,
     win: Window,
     atoms: &Atoms,
+    prop_slot: &mut usize,
     source_app: Option<String>,
     timeout: Duration,
 ) -> Result<ReadStep<Option<RawClip>>> {
-    let target_atoms = match request_targets(conn, win, atoms, timeout)? {
+    let target_atoms = match request_targets(conn, win, atoms, prop_slot, timeout)? {
         ReadStep::Done(Some(list)) => list,
         ReadStep::Done(None) => return Ok(ReadStep::Done(None)),
         ReadStep::Superseded(owner) => return Ok(ReadStep::Superseded(owner)),
@@ -403,7 +420,7 @@ fn read_selection(
         let Some(target_atom) = atoms.atom_for(source_mime) else {
             continue;
         };
-        match request_format(conn, win, atoms, target_atom, timeout) {
+        match request_format(conn, win, atoms, prop_slot, target_atom, timeout) {
             Ok(ReadStep::Done(Some(bytes))) if !bytes.is_empty() => {
                 formats.push((target_mime.to_owned(), bytes));
             }
@@ -422,14 +439,16 @@ fn request_targets(
     conn: &RustConnection,
     win: Window,
     atoms: &Atoms,
+    prop_slot: &mut usize,
     timeout: Duration,
 ) -> Result<ReadStep<Option<Vec<Atom>>>> {
-    let _ = conn.delete_property(win, atoms.property);
+    let property = atoms.next_property(prop_slot);
+    let _ = conn.delete_property(win, property);
     conn.convert_selection(
         win,
         atoms.clipboard,
         atoms.targets,
-        atoms.property,
+        property,
         x11rb::CURRENT_TIME,
     )?;
     conn.flush()?;
@@ -444,11 +463,15 @@ fn request_targets(
                 if ev.property == x11rb::NONE {
                     return Ok(ReadStep::Done(None));
                 }
+                if ev.property != property {
+                    let _ = conn.delete_property(win, ev.property);
+                    continue;
+                }
                 let reply = conn
                     .get_property(
                         true,
                         win,
-                        atoms.property,
+                        property,
                         AtomEnum::ANY,
                         0,
                         (MAX_FORMAT_BYTES / 4) as u32,
@@ -466,15 +489,17 @@ fn request_format(
     conn: &RustConnection,
     win: Window,
     atoms: &Atoms,
+    prop_slot: &mut usize,
     target_atom: Atom,
     timeout: Duration,
 ) -> Result<ReadStep<Option<Vec<u8>>>> {
-    let _ = conn.delete_property(win, atoms.property);
+    let property = atoms.next_property(prop_slot);
+    let _ = conn.delete_property(win, property);
     conn.convert_selection(
         win,
         atoms.clipboard,
         target_atom,
-        atoms.property,
+        property,
         x11rb::CURRENT_TIME,
     )?;
     conn.flush()?;
@@ -489,18 +514,22 @@ fn request_format(
                 if ev.property == x11rb::NONE {
                     return Ok(ReadStep::Done(None));
                 }
+                if ev.property != property {
+                    let _ = conn.delete_property(win, ev.property);
+                    continue;
+                }
                 let reply = conn
                     .get_property(
                         true,
                         win,
-                        atoms.property,
+                        property,
                         AtomEnum::ANY,
                         0,
                         (MAX_FORMAT_BYTES / 4) as u32 + 1,
                     )?
                     .reply()?;
                 if reply.type_ == atoms.incr {
-                    return read_incr(conn, win, atoms.clipboard, atoms.property, deadline);
+                    return read_incr(conn, win, atoms.clipboard, property, deadline);
                 }
                 if reply.value.len() > MAX_FORMAT_BYTES {
                     eprintln!("clipvault: skipped X11 format larger than {MAX_FORMAT_BYTES} bytes");
