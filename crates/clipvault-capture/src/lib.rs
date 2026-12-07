@@ -22,9 +22,58 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const TEXT_MIME: &str = "text/plain;charset=utf-8";
 /// MIME type used for images on every platform.
 pub const PNG_MIME: &str = "image/png";
+pub const HTML_MIME: &str = "text/html";
+pub const RTF_MIME: &str = "text/rtf";
+pub const URI_LIST_MIME: &str = "text/uri-list";
 
 /// Copies larger than this per format are skipped (README §7).
 pub(crate) const MAX_FORMAT_BYTES: usize = 20 * 1024 * 1024;
+/// Formats ClipVault knows how to write back onto the clipboard.
+/// MIME types accepted by [`ClipboardBackend::write`].
+pub const WRITABLE_MIMES: &[&str] = &[TEXT_MIME, HTML_MIME, RTF_MIME, URI_LIST_MIME, PNG_MIME];
+/// Terminal emulators that paste `CLIPBOARD` on `Ctrl+Shift+V` on Linux (since
+/// `Shift+Insert` pastes `PRIMARY` in many of them).
+const LINUX_TERMINALS: &[&str] = &[
+    "alacritty",
+    "com.gexperts.tilix",
+    "com.mitchellh.ghostty",
+    "contour",
+    "dev.warp.warp",
+    "foot",
+    "footclient",
+    "ghostty",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "guake",
+    "hyper",
+    "kgx",
+    "kitty",
+    "konsole",
+    "lxterminal",
+    "mate-terminal",
+    "org.gnome.console",
+    "org.gnome.ptyxis",
+    "org.gnome.terminal",
+    "org.kde.konsole",
+    "org.wezfurlong.wezterm",
+    "ptyxis",
+    "qterminal",
+    "rio",
+    "rxvt",
+    "sakura",
+    "st",
+    "tabby",
+    "terminator",
+    "terminology",
+    "tilix",
+    "urxvt",
+    "uxterm",
+    "warp",
+    "wezterm",
+    "xfce4-terminal",
+    "xterm",
+    "yakuake",
+];
 /// KDE convention, also set by KeePassXC and other password managers.
 #[cfg(target_os = "linux")]
 pub(crate) const SENSITIVE_HINT: &str = "x-kde-passwordManagerHint";
@@ -74,22 +123,44 @@ pub enum Event {
     PasteRequested,
 }
 
+/// Which paste keystroke to inject into the target window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PasteMode {
+    /// Standard `Ctrl+V`.
+    #[default]
+    Standard,
+    /// Linux terminal emulator (`Ctrl+Shift+V` on Linux, `Ctrl+V` on Windows).
+    Terminal,
+}
+
+/// Whether `app` (window class, desktop ID, or executable path) is a known Linux terminal
+/// emulator that expects `Ctrl+Shift+V` to paste `CLIPBOARD`.
+pub fn is_terminal_app(app: &str) -> bool {
+    let base = app.rsplit(['/', '\\']).next().unwrap_or(app);
+    let lower = base.trim().to_ascii_lowercase();
+    let key = lower
+        .strip_suffix(".desktop")
+        .or_else(|| lower.strip_suffix(".exe"))
+        .unwrap_or(&lower);
+    LINUX_TERMINALS.contains(&key)
+}
+
 /// Implemented once per platform, so the rest of the app never knows which OS it is on.
 pub trait ClipboardBackend: Send {
     /// Starts watching in the background and sends every [`Event`] on `tx`.
-    /// Copies flagged as sensitive by password managers are never sent.
+    /// Copies flagged as sensitive by password managers and ClipVault's own writes are never sent.
     fn watch(&mut self, tx: Sender<Event>) -> Result<()>;
-    /// Puts `data` on the system clipboard as `mime` (`TEXT_MIME` or `PNG_MIME`).
-    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()>;
-    /// Sends Ctrl+V to the focused window.
-    fn paste(&mut self) -> Result<()>;
+    /// Puts all `(mime, data)` formats on the system clipboard simultaneously.
+    fn write(&mut self, formats: &[(String, Vec<u8>)]) -> Result<()>;
+    /// Injects the paste shortcut (`Ctrl+V`, or `Ctrl+Shift+V` for [`PasteMode::Terminal`] on Linux).
+    fn paste(&mut self, mode: PasteMode) -> Result<()>;
 }
 
 /// Picks the backend for the current session (README §5).
 pub fn detect() -> Result<Box<dyn ClipboardBackend>> {
     #[cfg(windows)]
     {
-        Ok(Box::new(win32::Win32))
+        Ok(Box::new(win32::Win32::new()))
     }
     #[cfg(target_os = "linux")]
     {
@@ -221,6 +292,46 @@ pub(crate) fn paths_to_uri_list(paths: &[impl AsRef<str>]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Converts a `text/uri-list` back into Windows paths for `CF_HDROP`.
+#[cfg(any(windows, test))]
+pub(crate) fn uri_list_to_windows_paths(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("file://") else {
+            continue;
+        };
+        let path = if let Some(local) = rest.strip_prefix('/') {
+            local.replace('/', "\\")
+        } else {
+            format!(r"\\{}", rest.replace('/', "\\"))
+        };
+        if !path.is_empty() {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+pub(crate) fn validate_write_formats(formats: &[(String, Vec<u8>)]) -> Result<()> {
+    if formats.is_empty() {
+        return Err("cannot write an empty clip to the clipboard".into());
+    }
+    for (mime, data) in formats {
+        if !WRITABLE_MIMES.contains(&mime.as_str()) {
+            return Err(format!("unsupported clipboard format {mime}").into());
+        }
+        if data.len() > MAX_FORMAT_BYTES {
+            return Err(format!("clip larger than {MAX_FORMAT_BYTES} bytes").into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::ffi::OsString;
@@ -321,5 +432,23 @@ mod tests {
             paths_to_uri_list(&paths),
             b"file:///C:/Users/u/report.pdf\r\nfile://nas/share/photo.png\r\n"
         );
+    }
+
+    #[test]
+    fn converts_uri_list_back_to_windows_drive_and_unc_paths() {
+        let uris = b"# comment\r\nfile:///C:/Users/u/report.pdf\r\nfile://nas/share/photo.png\r\n";
+
+        assert_eq!(
+            uri_list_to_windows_paths(uris),
+            vec![
+                r"C:\Users\u\report.pdf".to_owned(),
+                r"\\nas\share\photo.png".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn recognizes_linux_terminal_apps_by_class_or_desktop_id() {
+        assert!(is_terminal_app("org.gnome.Ptyxis.desktop") && !is_terminal_app("firefox"));
     }
 }

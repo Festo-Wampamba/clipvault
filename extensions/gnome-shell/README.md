@@ -26,7 +26,7 @@ socket anyone could find:
 extension refuses to start ClipVault.
 
 | Threat | What stops it |
-|---|---|
+| --- | --- |
 | Any app asks the bridge for the clipboard | There is no session-bus API and no fixed socket. The only socket exists for a moment, in a private folder, and accepts only the PID of the child GNOME Shell just started. |
 | A program connects, then `exec`s the real ClipVault to pass the check | Trust is "the child GNOME Shell started", not "whatever runs at this PID", so another program can never hold the matching PID. |
 | A program snoops on D-Bus traffic (`dbus-monitor`) | Clipboard data goes peer-to-peer over that socket, never over the session bus. |
@@ -116,10 +116,12 @@ D-Bus interface `org.clipvault.Bridge1` at `/org/clipvault/Bridge`, on the one-t
 passed to ClipVault in `CLIPVAULT_BRIDGE_SOCKET`.
 
 | Member | Kind | Arguments |
-|---|---|---|
+| --- | --- | --- |
 | `ClipboardChanged` | signal | `a(say)`: list of (MIME type, bytes), `s`: source application (`""` if unknown) |
 | `PasteRequested` | signal | none; you pressed the paste-back shortcut |
-| `SetClipboard` | method | `s` MIME (`text/plain;charset=utf-8` or `image/png`), `ay` bytes |
+| `SetClipboard` | method | `s` MIME (`text/plain;charset=utf-8`, `text/html`, `text/rtf`, `text/uri-list`, or `image/png`), `ay` bytes |
+| `SetClipboardFormats` | method | `a(say)` formats; writes the clip onto the clipboard without triggering a self-capture signal |
 | `Paste` | method | none; once Shift, Ctrl, Alt and Super are released, presses Ctrl+V in the focused window (skipped if they are still held after 1 s) |
+| `PasteTerminal` | method | none; same modifier-release wait, then presses Ctrl+Shift+V for Linux terminals |
 
-Forwarded formats: text (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`, `STRING`, `TEXT`), HTML (`text/html`), RTF (`text/rtf`, `application/rtf`), file lists (`text/uri-list`, `x-special/gnome-copied-files`), and images (`image/png`, `image/jpeg`, `image/bmp`, `image/gif`, `image/webp`, `image/tiff`). `SetClipboard` places one format (`text/plain;charset=utf-8` or `image/png`).
+Forwarded formats: text (`text/plain;charset=utf-8`, `UTF8_STRING`, `text/plain`, `STRING`, `TEXT`), HTML (`text/html`), RTF (`text/rtf`, `application/rtf`), file lists (`text/uri-list`, `x-special/gnome-copied-files`), and images (`image/png`, `image/jpeg`, `image/bmp`, `image/gif`, `image/webp`, `image/tiff`).

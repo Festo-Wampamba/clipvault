@@ -1,13 +1,16 @@
 //! Windows backend: `AddClipboardFormatListener` (via clipboard-win's `Monitor`),
-//! clipboard read/write (text, HTML, RTF, file lists, PNG/bitmap), source-application
-//! lookup (`GetClipboardOwner` / `QueryFullProcessImageNameW`), and `SendInput` for paste.
+//! multi-format clipboard read/write (text, HTML, RTF, file lists, PNG/bitmap),
+//! source-application lookup (`GetClipboardOwner` / `QueryFullProcessImageNameW`),
+//! self-capture suppression via clipboard sequence numbers, and `SendInput` for paste.
 
 use std::io::Cursor;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
-use clipboard_win::{Clipboard, Getter, Monitor, formats, raw};
+use clipboard_win::{Clipboard, Getter, Monitor, formats, options, raw};
 use image::ImageFormat;
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::Threading::{
@@ -20,25 +23,36 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::{
-    ClipboardBackend, Event, MAX_FORMAT_BYTES, PNG_MIME, RawClip, Result, TEXT_MIME,
-    paths_to_uri_list,
+    ClipboardBackend, Event, HTML_MIME, MAX_FORMAT_BYTES, PNG_MIME, PasteMode, RTF_MIME, RawClip,
+    Result, TEXT_MIME, URI_LIST_MIME, paths_to_uri_list, uri_list_to_windows_paths,
+    validate_write_formats,
 };
 
 const OPEN_ATTEMPTS: usize = 10;
 const HTML_FORMAT: &str = "HTML Format";
 const RTF_FORMAT: &str = "Rich Text Format";
-const RTF_MIME: &str = "text/rtf";
-const URI_LIST_MIME: &str = "text/uri-list";
 /// Formats password managers add so clipboard tools skip the copy.
 const SENSITIVE_FORMATS: [&str; 2] = [
     "ExcludeClipboardContentFromMonitorProcessing",
     "Clipboard Viewer Ignore",
 ];
 
-pub struct Win32;
+pub struct Win32 {
+    /// Clipboard sequence number produced by ClipVault's own `write`, skipped by `watch`.
+    last_written_seq: Arc<AtomicU32>,
+}
+
+impl Win32 {
+    pub fn new() -> Self {
+        Self {
+            last_written_seq: Arc::new(AtomicU32::new(0)),
+        }
+    }
+}
 
 impl ClipboardBackend for Win32 {
     fn watch(&mut self, tx: Sender<Event>) -> Result<()> {
+        let last_written_seq = Arc::clone(&self.last_written_seq);
         let (ready_tx, ready_rx) = mpsc::channel();
         thread::spawn(move || {
             // The monitor's hidden window must live on the thread that pumps its messages.
@@ -59,6 +73,10 @@ impl ClipboardBackend for Win32 {
                         break;
                     }
                 }
+                let seq = raw::seq_num().map_or(0, std::num::NonZeroU32::get);
+                if seq != 0 && last_written_seq.load(Ordering::Acquire) == seq {
+                    continue;
+                }
                 match read_clip() {
                     Ok(Some(clip)) => {
                         if tx.send(Event::Clip(clip)).is_err() {
@@ -74,26 +92,55 @@ impl ClipboardBackend for Win32 {
         Ok(())
     }
 
-    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()> {
-        if data.len() > MAX_FORMAT_BYTES {
-            return Err(format!("clip larger than {MAX_FORMAT_BYTES} bytes").into());
-        }
-        let _clipboard = Clipboard::new_attempts(OPEN_ATTEMPTS)?;
-        match mime {
-            TEXT_MIME => raw::set_string(std::str::from_utf8(data)?)?,
-            PNG_MIME => {
-                // PNG keeps transparency for apps that read it; the bitmap is for everything else.
-                let png_format = raw::register_format("PNG")
-                    .ok_or("cannot register the PNG clipboard format")?;
-                raw::set(png_format.get(), data)?;
-                raw::set_bitmap(&png_to_bmp(data)?)?;
+    fn write(&mut self, formats: &[(String, Vec<u8>)]) -> Result<()> {
+        validate_write_formats(formats)?;
+        {
+            let _clipboard = Clipboard::new_attempts(OPEN_ATTEMPTS)?;
+            raw::empty()?;
+            for (mime, data) in formats {
+                match mime.as_str() {
+                    TEXT_MIME => {
+                        raw::set_string_with(std::str::from_utf8(data)?, options::NoClear)?
+                    }
+                    HTML_MIME => {
+                        let html_format = raw::register_format(HTML_FORMAT)
+                            .ok_or("cannot register the HTML clipboard format")?;
+                        raw::set_html_with(
+                            html_format.get(),
+                            std::str::from_utf8(data)?,
+                            options::NoClear,
+                        )?;
+                    }
+                    RTF_MIME => {
+                        let rtf_format = raw::register_format(RTF_FORMAT)
+                            .ok_or("cannot register the RTF clipboard format")?;
+                        raw::set_without_clear(rtf_format.get(), data)?;
+                    }
+                    URI_LIST_MIME => {
+                        let paths = uri_list_to_windows_paths(data);
+                        if !paths.is_empty() {
+                            raw::set_file_list_with(&paths, options::NoClear)?;
+                        }
+                    }
+                    PNG_MIME => {
+                        // PNG keeps transparency for apps that read it; the bitmap is for everything else.
+                        let png_format = raw::register_format("PNG")
+                            .ok_or("cannot register the PNG clipboard format")?;
+                        raw::set_without_clear(png_format.get(), data)?;
+                        raw::set_bitmap_with(&png_to_bmp(data)?, options::NoClear)?;
+                    }
+                    other => return Err(format!("unsupported clipboard format {other}").into()),
+                }
             }
-            other => return Err(format!("unsupported clipboard format {other}").into()),
+        }
+        if let Some(seq) = raw::seq_num() {
+            self.last_written_seq.store(seq.get(), Ordering::Release);
         }
         Ok(())
     }
 
-    fn paste(&mut self) -> Result<()> {
+    fn paste(&mut self, _mode: PasteMode) -> Result<()> {
+        // Windows Terminal and modern PowerShell accept Ctrl+V directly.
         let inputs = [
             key(VK_CONTROL, 0),
             key(VK_V, 0),

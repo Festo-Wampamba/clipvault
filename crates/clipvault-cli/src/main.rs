@@ -9,7 +9,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use clipvault_core::{ClipId, ClipSummary, Store};
 
@@ -18,6 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const USAGE: &str = "usage: clipvault <command>
 
   run               record the clipboard (on GNOME, the ClipVault Bridge extension starts this)
+  toggle            open or hide the desktop popup (for compositor shortcuts)
   list [N]          show the N most recent clips (default 20), newest first
   search QUERY      find clips containing every word; /pattern/ for a regex
   pin ID            keep a clip forever
@@ -25,6 +26,11 @@ const USAGE: &str = "usage: clipvault <command>
   delete ID         remove a clip and wipe it from disk
   clear             remove every clip that is not pinned
   private [on|off]  pause or resume recording; without on/off, show which";
+
+#[cfg(windows)]
+const DESKTOP_BIN_NAME: &str = "clipvault-desktop.exe";
+#[cfg(not(windows))]
+const DESKTOP_BIN_NAME: &str = "clipvault-desktop";
 
 const DEFAULT_LIMIT: usize = 20;
 const PREVIEW_CHARS: usize = 70;
@@ -44,6 +50,9 @@ fn run(args: &[&str]) -> Result<()> {
     if matches!(args, ["help" | "--help" | "-h"]) {
         println!("{USAGE}");
         return Ok(());
+    }
+    if matches!(args, ["toggle"]) {
+        return toggle_desktop();
     }
     let dir = data_dir()?;
     match args {
@@ -81,6 +90,41 @@ fn run(args: &[&str]) -> Result<()> {
         ["private", "off"] => Ok(Store::open(&dir)?.set_private_mode(false)?),
         _ => Err(USAGE.into()),
     }
+}
+
+fn toggle_desktop() -> Result<()> {
+    let bin = desktop_bin_from(|key| env::var_os(key), env::current_exe().ok())?;
+    Command::new(&bin)
+        .arg("--toggle")
+        .spawn()
+        .map_err(|e| format!("could not launch {}: {e}", bin.display()))?;
+    Ok(())
+}
+
+/// Resolves the ClipVault desktop binary for `clipvault toggle`:
+/// 1. `CLIPVAULT_DESKTOP_BIN` when set (must be an absolute path),
+/// 2. a sibling `clipvault-desktop` next to the running `clipvault` executable,
+/// 3. `clipvault-desktop` on `PATH`.
+fn desktop_bin_from(
+    var: impl Fn(&str) -> Option<OsString>,
+    current_exe: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(raw) = var("CLIPVAULT_DESKTOP_BIN") {
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err("CLIPVAULT_DESKTOP_BIN must be an absolute path".into());
+        }
+        return Ok(path);
+    }
+    if let Some(exe) = current_exe
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(DESKTOP_BIN_NAME);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from(DESKTOP_BIN_NAME))
 }
 
 fn data_dir() -> Result<PathBuf> {
@@ -217,6 +261,23 @@ mod tests {
         let dir = data_dir_from(env_of(&[("HOME", "")]));
 
         assert!(dir.is_err());
+    }
+
+    #[test]
+    fn a_relative_clipvault_desktop_bin_is_refused() {
+        let bin = desktop_bin_from(
+            env_of(&[("CLIPVAULT_DESKTOP_BIN", "clipvault-desktop")]),
+            None,
+        );
+
+        assert!(bin.is_err());
+    }
+
+    #[test]
+    fn desktop_bin_falls_back_to_default_name_on_path() {
+        let bin = desktop_bin_from(env_of(&[]), None);
+
+        assert_eq!(bin.unwrap(), PathBuf::from(DESKTOP_BIN_NAME));
     }
 
     #[test]

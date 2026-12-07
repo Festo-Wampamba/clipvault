@@ -71,6 +71,47 @@ impl Kind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    /// `Text`, `Html`, and `Rtf` clips.
+    Text,
+    Images,
+    /// Text-like clips whose trimmed plain text is a single `http://` or `https://` URL.
+    Links,
+    Files,
+    Pinned,
+}
+
+impl Filter {
+    fn sql_predicate(self) -> &'static str {
+        match self {
+            Self::All => "1 = 1",
+            Self::Text | Self::Links => "clip.kind IN ('text', 'html', 'rtf')",
+            Self::Images => "clip.kind = 'image'",
+            Self::Files => "clip.kind = 'files'",
+            Self::Pinned => "clip.pinned = 1",
+        }
+    }
+}
+
+/// Whether `text` (ignoring surrounding whitespace) is a single `http://` or `https://` URL.
+pub fn is_single_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+}
+
 /// What the history list shows for a clip; fetch the payload with [`Store::formats`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipSummary {
@@ -211,6 +252,10 @@ impl Store {
         Ok(Added::Inserted(id))
     }
 
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Newest first.
     pub fn recent(&self, limit: usize) -> Result<Vec<ClipSummary>> {
         let sql = format!(
@@ -224,25 +269,45 @@ impl Store {
     /// `/pattern/` searches clip text with a case-insensitive regex; anything else matches
     /// clips containing every word as a prefix ("inv 20" finds "invoice 2025"). Newest first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<ClipSummary>> {
+        self.query(Filter::All, query, limit)
+    }
+
+    /// Filters clips by [`Filter`] and optional search `query` (prefix words or `/regex/`).
+    /// Newest first, in chronological `last_used_at` order.
+    pub fn query(&self, filter: Filter, query: &str, limit: usize) -> Result<Vec<ClipSummary>> {
         let query = query.trim();
         let pattern = query
             .strip_prefix('/')
             .and_then(|q| q.strip_suffix('/'))
             .filter(|p| !p.is_empty());
         if let Some(pattern) = pattern {
-            return self.regex_search(pattern, limit);
+            return self.regex_query(filter, pattern, limit);
         }
         // Each word becomes a quoted prefix term, so FTS5 operators in the query are literal text.
         let terms: Vec<String> = query
             .split_whitespace()
             .map(|word| format!("\"{}\"*", word.replace('"', "\"\"")))
             .collect();
-        if terms.is_empty() {
+        if filter == Filter::All && terms.is_empty() {
             return self.recent(limit);
+        }
+        let predicate = filter.sql_predicate();
+        if filter == Filter::Links {
+            return self.links_query(predicate, &terms, limit);
+        }
+        if terms.is_empty() {
+            let sql = format!(
+                "SELECT {SUMMARY_COLUMNS} FROM clip
+                 WHERE {predicate}
+                 ORDER BY last_used_at DESC, id DESC LIMIT ?1"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map([to_i64(limit as u64)], summary_from_row)?;
+            return Ok(rows.collect::<rusqlite::Result<_>>()?);
         }
         let sql = format!(
             "SELECT {SUMMARY_COLUMNS} FROM clip
-             WHERE id IN (SELECT rowid FROM clip_fts WHERE clip_fts MATCH ?1)
+             WHERE {predicate} AND id IN (SELECT rowid FROM clip_fts WHERE clip_fts MATCH ?1)
              ORDER BY last_used_at DESC, id DESC LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -253,15 +318,65 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    fn links_query(
+        &self,
+        predicate: &str,
+        terms: &[String],
+        limit: usize,
+    ) -> Result<Vec<ClipSummary>> {
+        let mut found = Vec::new();
+        if terms.is_empty() {
+            let sql = format!(
+                "SELECT {SUMMARY_COLUMNS}, clip_fts.body FROM clip
+                 JOIN clip_fts ON clip_fts.rowid = clip.id
+                 WHERE {predicate}
+                 ORDER BY last_used_at DESC, id DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if found.len() == limit {
+                    break;
+                }
+                let body: String = row.get(9)?;
+                if is_single_url(&body) {
+                    found.push(summary_from_row(row)?);
+                }
+            }
+        } else {
+            let sql = format!(
+                "SELECT {SUMMARY_COLUMNS}, clip_fts.body FROM clip
+                 JOIN clip_fts ON clip_fts.rowid = clip.id
+                 WHERE {predicate} AND clip.id IN (SELECT rowid FROM clip_fts WHERE clip_fts MATCH ?1)
+                 ORDER BY last_used_at DESC, id DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([terms.join(" ")])?;
+            while let Some(row) = rows.next()? {
+                if found.len() == limit {
+                    break;
+                }
+                let body: String = row.get(9)?;
+                if is_single_url(&body) {
+                    found.push(summary_from_row(row)?);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     // ponytail: linear scan of every clip's text, fine for the default 500-item history;
     // add a regex-capable index if limits grow by orders of magnitude.
-    fn regex_search(&self, pattern: &str, limit: usize) -> Result<Vec<ClipSummary>> {
+    fn regex_query(&self, filter: Filter, pattern: &str, limit: usize) -> Result<Vec<ClipSummary>> {
         let regex = RegexBuilder::new(pattern)
             .case_insensitive(true)
             .size_limit(REGEX_SIZE_LIMIT)
             .build()?;
+        let predicate = filter.sql_predicate();
         let sql = format!(
-            "SELECT {SUMMARY_COLUMNS}, clip_fts.body FROM clip JOIN clip_fts ON clip_fts.rowid = clip.id
+            "SELECT {SUMMARY_COLUMNS}, clip_fts.body FROM clip
+             JOIN clip_fts ON clip_fts.rowid = clip.id
+             WHERE {predicate}
              ORDER BY last_used_at DESC, id DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -272,11 +387,50 @@ impl Store {
                 break;
             }
             let body: String = row.get(9)?;
-            if regex.is_match(&body) {
+            if (filter != Filter::Links || is_single_url(&body)) && regex.is_match(&body) {
                 found.push(summary_from_row(row)?);
             }
         }
         Ok(found)
+    }
+
+    /// Formats to place on the clipboard when recalling `id`. When `plain_only` is true,
+    /// returns only the UTF-8 plain-text format if the clip has one.
+    pub fn recall_formats(&self, id: ClipId, plain_only: bool) -> Result<Vec<Format>> {
+        let formats = self.formats(id)?;
+        if plain_only {
+            Ok(formats
+                .into_iter()
+                .filter(|f| f.mime == TEXT_MIME)
+                .collect())
+        } else {
+            Ok(formats)
+        }
+    }
+
+    /// Records that clip `id` was recalled: bumps `last_used_at` and increments `use_count`.
+    /// In private mode, verifies `id` exists without modifying Vault metadata.
+    pub fn record_recall(&mut self, id: ClipId, now: i64) -> Result<()> {
+        if self.private_mode()? {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM clip WHERE id = ?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            return if exists {
+                Ok(())
+            } else {
+                Err(Error::NotFound(id))
+            };
+        }
+        let changed = self.conn.execute(
+            "UPDATE clip SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound(id));
+        }
+        Ok(())
     }
 
     /// Every stored format of a clip, in the order they were added.
