@@ -8,7 +8,7 @@
 
 use std::sync::mpsc;
 
-use clipvault_capture::{Event, PNG_MIME, RawClip, Result, TEXT_MIME, detect};
+use clipvault_capture::{Event, PNG_MIME, PasteMode, RawClip, Result, TEXT_MIME, detect};
 
 const PREVIEW_CHARS: usize = 60;
 
@@ -43,8 +43,8 @@ fn main() -> Result<()> {
                     println!("the previous clip has no text or PNG to paste");
                     continue;
                 };
-                backend.write(mime, &data)?;
-                backend.paste()?;
+                backend.write(&[(mime.to_owned(), data.clone())])?;
+                backend.paste(PasteMode::Standard)?;
                 println!("pasted the previous clip: {} bytes as {mime}", data.len());
             }
         }

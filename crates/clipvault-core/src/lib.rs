@@ -3,13 +3,16 @@
 
 mod migrate;
 mod pipeline;
+mod settings;
 mod store;
 
-pub use pipeline::{MAX_CLIP_BYTES, Outcome, Skip, app_key, capture};
+pub use pipeline::{MAX_CLIP_BYTES, Outcome, Skip, app_key, built_in_excluded_apps, capture};
 
 pub use migrate::{LATEST_SCHEMA_VERSION, migrate_down_to};
+pub use settings::{DEFAULT_HOTKEY, Settings, Theme};
 pub use store::{
-    Added, ClipId, ClipSummary, Format, Kind, Limits, NewClip, PNG_MIME, Store, TEXT_MIME,
+    Added, ClipId, ClipSummary, Filter, Format, Kind, Limits, NewClip, PNG_MIME, Store, TEXT_MIME,
+    is_single_url,
 };
 
 #[derive(Debug, thiserror::Error)]

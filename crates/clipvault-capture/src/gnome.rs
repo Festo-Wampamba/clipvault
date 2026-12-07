@@ -16,7 +16,10 @@ use rustix::process::{DumpableBehavior, Pid};
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::Type as MessageType;
 
-use crate::{ClipboardBackend, Event, RawClip, Result};
+use crate::{
+    ClipboardBackend, Event, HTML_MIME, PNG_MIME, PasteMode, RTF_MIME, RawClip, Result, TEXT_MIME,
+    URI_LIST_MIME, validate_write_formats,
+};
 
 /// Set by the extension when it starts ClipVault: path of the one-time bridge socket.
 pub const SOCKET_ENV: &str = "CLIPVAULT_BRIDGE_SOCKET";
@@ -119,22 +122,66 @@ impl ClipboardBackend for GnomeBridge {
         Ok(())
     }
 
-    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()> {
-        self.conn.call_method(
+    fn write(&mut self, formats: &[(String, Vec<u8>)]) -> Result<()> {
+        validate_write_formats(formats)?;
+        let res = self.conn.call_method(
             None::<&str>,
             OBJECT_PATH,
             Some(INTERFACE),
-            "SetClipboard",
-            &(mime, data),
-        )?;
-        Ok(())
+            "SetClipboardFormats",
+            &(formats,),
+        );
+        match res {
+            Ok(_) => Ok(()),
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+            {
+                let (mime, data) = primary_format(formats)
+                    .ok_or("no format supported by the older GNOME Bridge extension")?;
+                self.conn.call_method(
+                    None::<&str>,
+                    OBJECT_PATH,
+                    Some(INTERFACE),
+                    "SetClipboard",
+                    &(mime, data),
+                )?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
-    fn paste(&mut self) -> Result<()> {
+    fn paste(&mut self, mode: PasteMode) -> Result<()> {
+        if mode == PasteMode::Terminal {
+            let res = self.conn.call_method(
+                None::<&str>,
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "PasteTerminal",
+                &(),
+            );
+            match res {
+                Ok(_) => return Ok(()),
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         self.conn
             .call_method(None::<&str>, OBJECT_PATH, Some(INTERFACE), "Paste", &())?;
         Ok(())
     }
+}
+
+fn primary_format(formats: &[(String, Vec<u8>)]) -> Option<(&str, &[u8])> {
+    [PNG_MIME, URI_LIST_MIME, HTML_MIME, RTF_MIME, TEXT_MIME]
+        .into_iter()
+        .find_map(|wanted| {
+            formats
+                .iter()
+                .find(|(m, _)| m == wanted)
+                .map(|(m, d)| (m.as_str(), d.as_slice()))
+        })
 }
 
 type ClipFormats = Vec<(String, Vec<u8>)>;

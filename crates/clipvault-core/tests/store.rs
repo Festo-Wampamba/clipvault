@@ -3,7 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use clipvault_core::{
-    Added, ClipId, Error, Format, Kind, Limits, NewClip, PNG_MIME, Store, TEXT_MIME,
+    Added, ClipId, Error, Filter, Format, Kind, Limits, NewClip, PNG_MIME, Settings, Store,
+    TEXT_MIME, Theme, is_single_url,
 };
 use tempfile::TempDir;
 
@@ -522,4 +523,202 @@ fn the_history_folder_is_private() {
     let mode = fs::metadata(dir.path()).unwrap().permissions().mode();
 
     assert_eq!(mode & 0o777, 0o700);
+}
+
+fn query_ids(store: &Store, filter: Filter, query: &str) -> Vec<ClipId> {
+    store
+        .query(filter, query, 100)
+        .unwrap()
+        .iter()
+        .map(|c| c.id)
+        .collect()
+}
+
+#[test]
+fn text_filter_includes_plain_html_and_rtf_clips() {
+    let (_dir, mut store) = open();
+    let plain = add(&mut store, &text("plain"), 1);
+    let html = add(&mut store, &clip("text/html", b"<b>rich</b>"), 2);
+    let rtf = add(&mut store, &clip("text/rtf", br"{\rtf1 hi}"), 3);
+    add(&mut store, &clip(PNG_MIME, &png_header(10, 10)), 4);
+    add(&mut store, &clip("text/uri-list", b"file:///a.txt\r\n"), 5);
+
+    assert_eq!(query_ids(&store, Filter::Text, ""), vec![rtf, html, plain]);
+}
+
+#[test]
+fn images_filter_returns_only_image_clips() {
+    let (_dir, mut store) = open();
+    add(&mut store, &text("plain"), 1);
+    let img = add(&mut store, &clip(PNG_MIME, &png_header(10, 10)), 2);
+
+    assert_eq!(query_ids(&store, Filter::Images, ""), vec![img]);
+}
+
+#[test]
+fn files_filter_returns_only_file_list_clips() {
+    let (_dir, mut store) = open();
+    add(&mut store, &text("plain"), 1);
+    let files = add(&mut store, &clip("text/uri-list", b"file:///a.txt\r\n"), 2);
+
+    assert_eq!(query_ids(&store, Filter::Files, ""), vec![files]);
+}
+
+#[test]
+fn pinned_filter_returns_only_pinned_clips() {
+    let (_dir, mut store) = open();
+    let pinned = add(&mut store, &text("keep"), 1);
+    store.set_pinned(pinned, true).unwrap();
+    add(&mut store, &text("unpinned"), 2);
+
+    assert_eq!(query_ids(&store, Filter::Pinned, ""), vec![pinned]);
+}
+
+#[test]
+fn links_filter_matches_only_single_http_or_https_urls() {
+    let (_dir, mut store) = open();
+    let link = add(
+        &mut store,
+        &text("  https://github.com/Festo-Wampamba/clipvault  "),
+        1,
+    );
+    add(&mut store, &text("see https://example.com for details"), 2);
+    add(&mut store, &text("file:///home/u/doc.pdf"), 3);
+
+    assert_eq!(query_ids(&store, Filter::Links, ""), vec![link]);
+}
+
+#[test]
+fn links_filter_combines_with_search_query() {
+    let (_dir, mut store) = open();
+    let matching = add(&mut store, &text("https://github.com/clipvault"), 1);
+    add(&mut store, &text("https://example.org/docs"), 2);
+
+    assert_eq!(query_ids(&store, Filter::Links, "github"), vec![matching]);
+}
+
+#[test]
+fn links_filter_combines_with_regex_search() {
+    let (_dir, mut store) = open();
+    let matching = add(&mut store, &text("https://example.com/pr/42"), 1);
+    add(&mut store, &text("https://example.com/about"), 2);
+
+    assert_eq!(
+        query_ids(&store, Filter::Links, r"/pr/\d+/"),
+        vec![matching]
+    );
+}
+
+#[test]
+fn single_url_rejects_empty_hosts_and_whitespace() {
+    assert!(!is_single_url("https://") && !is_single_url("https://a.com https://b.com"));
+}
+
+#[test]
+fn record_recall_bumps_recency_and_increments_use_count() {
+    let (_dir, mut store) = open();
+    let first = add(&mut store, &text("first"), 1);
+    add(&mut store, &text("second"), 2);
+
+    store.record_recall(first, 10).unwrap();
+
+    let top = &store.recent(1).unwrap()[0];
+    assert_eq!((top.id, top.last_used_at, top.use_count), (first, 10, 1));
+}
+
+#[test]
+fn record_recall_does_not_mutate_metadata_in_private_mode() {
+    let (_dir, mut store) = open();
+    let first = add(&mut store, &text("first"), 1);
+    let second = add(&mut store, &text("second"), 2);
+    store.set_private_mode(true).unwrap();
+
+    store.record_recall(first, 10).unwrap();
+
+    let clips = store.recent(2).unwrap();
+    assert_eq!(
+        (
+            clips[0].id,
+            clips[1].id,
+            clips[1].last_used_at,
+            clips[1].use_count
+        ),
+        (second, first, 1, 0)
+    );
+}
+
+#[test]
+fn recall_formats_plain_only_returns_only_plain_text() {
+    let (_dir, mut store) = open();
+    let rich = NewClip {
+        formats: vec![
+            Format {
+                mime: TEXT_MIME.to_owned(),
+                data: b"hello".to_vec(),
+            },
+            Format {
+                mime: "text/html".to_owned(),
+                data: b"<b>hello</b>".to_vec(),
+            },
+        ],
+        source_app: None,
+    };
+    let id = add(&mut store, &rich, 1);
+
+    let plain = store.recall_formats(id, true).unwrap();
+
+    assert_eq!(plain, vec![rich.formats[0].clone()]);
+}
+
+#[test]
+fn settings_round_trip_through_the_vault_database() {
+    let (_dir, mut store) = open();
+    let custom = Settings {
+        max_items: 250,
+        max_age_days: 0,
+        max_total_mb: 512,
+        clear_on_startup: true,
+        private_mode: true,
+        hotkey: "Super+Shift+V".to_owned(),
+        theme: Theme::Dark,
+    };
+
+    store.save_settings(&custom, 100).unwrap();
+
+    assert_eq!(store.settings().unwrap(), custom);
+}
+
+#[test]
+fn zero_retention_settings_map_to_unlimited_limits() {
+    let settings = Settings {
+        max_items: 0,
+        max_age_days: 0,
+        max_total_mb: 0,
+        ..Settings::default()
+    };
+
+    assert_eq!(
+        settings.limits(),
+        Limits {
+            max_items: None,
+            max_age: None,
+            max_total_bytes: None,
+        }
+    );
+}
+
+#[test]
+fn saving_lower_retention_limits_prunes_immediately() {
+    let (_dir, mut store) = open();
+    add(&mut store, &text("oldest"), 1);
+    let middle = add(&mut store, &text("middle"), 2);
+    let newest = add(&mut store, &text("newest"), 3);
+    let tightened = Settings {
+        max_items: 2,
+        ..Settings::default()
+    };
+
+    store.save_settings(&tightened, 4).unwrap();
+
+    assert_eq!(recent_ids(&store), vec![newest, middle]);
 }

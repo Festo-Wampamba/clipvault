@@ -43,7 +43,8 @@ const IMAGE_SOURCES = [
     'image/webp',
     'image/tiff',
 ];
-const WRITABLE = [TEXT_MIME, 'image/png'];
+const WRITABLE = [TEXT_MIME, 'text/html', 'text/rtf', 'text/uri-list', 'image/png'];
+const WRITE_PRIORITY = ['image/png', 'text/uri-list', 'text/html', 'text/rtf', TEXT_MIME];
 // KDE convention, also set by KeePassXC and other password managers.
 const SENSITIVE_HINT = 'x-kde-passwordManagerHint';
 // Modifiers that must be up before the synthetic Ctrl+V; Super can report as either mask.
@@ -68,7 +69,11 @@ const BRIDGE_XML = `
       <arg name="mime" type="s" direction="in"/>
       <arg name="data" type="ay" direction="in"/>
     </method>
+    <method name="SetClipboardFormats">
+      <arg name="formats" type="a(say)" direction="in"/>
+    </method>
     <method name="Paste"/>
+    <method name="PasteTerminal"/>
   </interface>
 </node>`;
 
@@ -197,7 +202,9 @@ export default class ClipVaultBridge extends Extension {
         }
         const exported = Gio.DBusExportedObject.wrapJSObject(BRIDGE_XML, {
             SetClipboard: (mime, data) => this._setClipboard(mime, data),
-            Paste: () => this._paste(),
+            SetClipboardFormats: formats => this._setClipboardFormats(formats),
+            Paste: () => this._paste(false),
+            PasteTerminal: () => this._paste(true),
         });
         exported.export(connection, OBJECT_PATH);
         const closedId = connection.connect('closed', () => this._dropClient());
@@ -231,11 +238,11 @@ export default class ClipVaultBridge extends Extension {
 
     async _forwardClipboard(owner) {
         // Nothing is read from the clipboard unless the verified ClipVault is connected
-        // and the session is unlocked.
-        if (this._client === null || Main.sessionMode.currentMode !== 'user')
+        // and the session is unlocked. Ignore ClipVault's own clipboard writes on Recall.
+        if (this._client === null || Main.sessionMode.currentMode !== 'user' || owner === this._ownedSource)
             return;
         const generation = ++this._generation;
-        const sourceApp = owner === this._ownedSource ? '' : focusedApp();
+        const sourceApp = focusedApp();
         const type = Meta.SelectionType.SELECTION_CLIPBOARD;
         const offered = this._selection.get_mimetypes(type);
         if (offered.includes(SENSITIVE_HINT))
@@ -288,17 +295,34 @@ export default class ClipVaultBridge extends Extension {
         this._selection.set_owner(Meta.SelectionType.SELECTION_CLIPBOARD, source);
     }
 
+    _setClipboardFormats(formats) {
+        if (!Array.isArray(formats) || formats.length === 0)
+            throw new Error('empty clip formats');
+        for (const [mime, data] of formats) {
+            if (!WRITABLE.includes(mime))
+                throw new Error(`unsupported format ${mime}`);
+            if (data.length > MAX_FORMAT_BYTES)
+                throw new Error(`clip larger than ${MAX_FORMAT_BYTES} bytes`);
+        }
+        // Mutter 14's Meta.SelectionSourceMemory holds one MIME type and GJS cannot
+        // override Meta.SelectionSource.vfunc_read_async, so pick the richest format.
+        const chosen = WRITE_PRIORITY
+            .map(wanted => formats.find(([mime]) => mime === wanted))
+            .find(Boolean) ?? formats[0];
+        this._setClipboard(chosen[0], chosen[1]);
+    }
+
     // The paste shortcut's own keys are still down when ClipVault asks to paste. Sent then,
     // Ctrl+V would reach the app as Ctrl+Shift+Super+V, which most apps ignore; so wait for
     // them to be let go. If they never are, skip it: the clip is already on the clipboard.
-    _paste() {
+    _paste(terminal = false) {
         this._cancelPaste();
         let waitedMs = 0;
         const attempt = () => {
             const [, , modifiers] = global.get_pointer();
             if ((modifiers & HELD_MODIFIERS) === 0) {
                 this._pasteSourceId = 0;
-                this._sendCtrlV();
+                this._sendPasteKeys(terminal);
                 return GLib.SOURCE_REMOVE;
             }
             waitedMs += RELEASE_POLL_MS;
@@ -319,13 +343,17 @@ export default class ClipVaultBridge extends Extension {
         this._pasteSourceId = 0;
     }
 
-    _sendCtrlV() {
+    _sendPasteKeys(terminal) {
         this._keyboard ??= Clutter.get_default_backend().get_default_seat()
             .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
         const now = GLib.get_monotonic_time();
         this._keyboard.notify_keyval(now, Clutter.KEY_Control_L, Clutter.KeyState.PRESSED);
+        if (terminal)
+            this._keyboard.notify_keyval(now, Clutter.KEY_Shift_L, Clutter.KeyState.PRESSED);
         this._keyboard.notify_keyval(now, Clutter.KEY_v, Clutter.KeyState.PRESSED);
         this._keyboard.notify_keyval(now, Clutter.KEY_v, Clutter.KeyState.RELEASED);
+        if (terminal)
+            this._keyboard.notify_keyval(now, Clutter.KEY_Shift_L, Clutter.KeyState.RELEASED);
         this._keyboard.notify_keyval(now, Clutter.KEY_Control_L, Clutter.KeyState.RELEASED);
     }
 }

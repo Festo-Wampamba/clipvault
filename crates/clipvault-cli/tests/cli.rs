@@ -143,3 +143,80 @@ fn an_unknown_command_fails() {
 
     assert!(!output.status.success());
 }
+
+#[test]
+fn toggle_rejects_a_relative_desktop_binary_override() {
+    let dir = TempDir::new().unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_clipvault"))
+        .arg("toggle")
+        .env("CLIPVAULT_DATA_DIR", dir.path())
+        .env("CLIPVAULT_DESKTOP_BIN", "relative-desktop")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+}
+
+#[test]
+fn toggle_fails_clearly_when_the_desktop_binary_is_missing() {
+    let dir = TempDir::new().unwrap();
+    let missing = dir.path().join("no-such-clipvault-desktop");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_clipvault"))
+        .arg("toggle")
+        .env("CLIPVAULT_DATA_DIR", dir.path())
+        .env("CLIPVAULT_DESKTOP_BIN", &missing)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+}
+
+#[cfg(unix)]
+fn wait_for_file(path: &Path) -> String {
+    use std::fs;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !path.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::read_to_string(path).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn toggle_invokes_the_desktop_binary_with_the_toggle_flag() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let tmp = dir.path().join("args.tmp");
+    let marker = dir.path().join("args.txt");
+    let script = dir.path().join("fake-desktop.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$*\" > \"{}\" && mv \"{}\" \"{}\"\n",
+            tmp.display(),
+            tmp.display(),
+            marker.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_clipvault"))
+        .arg("toggle")
+        .env("CLIPVAULT_DATA_DIR", dir.path())
+        .env("CLIPVAULT_DESKTOP_BIN", &script)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        (output.status.success(), wait_for_file(&marker)),
+        (true, "--toggle".to_owned())
+    );
+}

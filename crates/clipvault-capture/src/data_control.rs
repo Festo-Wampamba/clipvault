@@ -50,22 +50,25 @@ use zbus::message::Type as MessageType;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use crate::{
-    ClipboardBackend, Error, Event, MAX_FORMAT_BYTES, PNG_MIME, RawClip, Result, TEXT_MIME,
-    TEXT_OFFERED, select_formats,
+    ClipboardBackend, Error, Event, MAX_FORMAT_BYTES, PasteMode, RawClip, Result, TEXT_MIME,
+    TEXT_OFFERED, select_formats, validate_write_formats,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING_OFFERS: usize = 16;
 
-/// Linux evdev keycodes (`<LCTL>` = 29 + 8 = 37, `<AB04>` = 47 + 8 = 55 in XKB).
+/// Linux evdev keycodes (`<LCTL>` = 29 + 8 = 37, `<LFSH>` = 42 + 8 = 50, `<AB04>` = 47 + 8 = 55).
 const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTSHIFT: u32 = 42;
 const KEY_V: u32 = 47;
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
+const MOD_SHIFT: u32 = 1;
 const MOD_CONTROL: u32 = 4;
 const KEYMAP_FORMAT_XKB_V1: u32 = 1;
 
 /// X11 keysyms used by `org.freedesktop.portal.RemoteDesktop.NotifyKeyboardKeysym`.
+const XK_SHIFT_L: i32 = 0xffe1;
 const XK_CONTROL_L: i32 = 0xffe3;
 const XK_V: i32 = 0x0076;
 
@@ -74,12 +77,13 @@ const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 
-/// Minimal XKB keymap mapping evdev 29 to `Control_L` and 47 to `v`, with a trailing NUL.
+/// Minimal XKB keymap mapping evdev 29 to `Control_L`, 42 to `Shift_L`, and 47 to `v`, with a trailing NUL.
 const VIRTUAL_KEYMAP: &[u8] = b"xkb_keymap {
   xkb_keycodes \"clipvault\" {
     minimum = 8;
     maximum = 255;
     <LCTL> = 37;
+    <LFSH> = 50;
     <AB04> = 55;
   };
   xkb_types \"clipvault\" {
@@ -102,8 +106,10 @@ const VIRTUAL_KEYMAP: &[u8] = b"xkb_keymap {
   };
   xkb_symbols \"clipvault\" {
     key <LCTL> { [ Control_L ] };
+    key <LFSH> { [ Shift_L ] };
     key <AB04> { [ v, V ] };
     modifier_map Control { <LCTL> };
+    modifier_map Shift { <LFSH> };
   };
 };\0";
 
@@ -136,11 +142,11 @@ enum Command {
         ready: Sender<()>,
     },
     Write {
-        mime: String,
-        data: Vec<u8>,
+        formats: Vec<(String, Vec<u8>)>,
         reply: Sender<Result<()>>,
     },
     Paste {
+        mode: PasteMode,
         reply: Sender<Result<bool>>,
     },
 }
@@ -224,17 +230,11 @@ impl ClipboardBackend for DataControl {
         Ok(())
     }
 
-    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()> {
-        if mime != TEXT_MIME && mime != PNG_MIME {
-            return Err(format!("unsupported clipboard format {mime}").into());
-        }
-        if data.len() > MAX_FORMAT_BYTES {
-            return Err(format!("clip larger than {MAX_FORMAT_BYTES} bytes").into());
-        }
+    fn write(&mut self, formats: &[(String, Vec<u8>)]) -> Result<()> {
+        validate_write_formats(formats)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_command(Command::Write {
-            mime: mime.to_owned(),
-            data: data.to_vec(),
+            formats: formats.to_vec(),
             reply: reply_tx,
         })?;
         reply_rx
@@ -242,33 +242,40 @@ impl ClipboardBackend for DataControl {
             .map_err(|_| Error::from("the Wayland data-control worker stopped"))?
     }
 
-    fn paste(&mut self) -> Result<()> {
+    fn paste(&mut self, mode: PasteMode) -> Result<()> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send_command(Command::Paste { reply: reply_tx })?;
+        self.send_command(Command::Paste {
+            mode,
+            reply: reply_tx,
+        })?;
         let handled_by_vk = reply_rx
             .recv()
             .map_err(|_| Error::from("the Wayland data-control worker stopped"))??;
         if handled_by_vk {
             return Ok(());
         }
+        let shortcut = match mode {
+            PasteMode::Standard => "Ctrl+V",
+            PasteMode::Terminal => "Ctrl+Shift+V",
+        };
         if self.portal.is_none() {
             match PortalPaster::connect(self.io_timeout) {
                 Ok(portal) => self.portal = Some(portal),
                 Err(e) => {
                     eprintln!(
-                        "clipvault: could not send Ctrl+V ({e}); \
-                         the clip is on the clipboard, press Ctrl+V to paste"
+                        "clipvault: could not send {shortcut} ({e}); \
+                         the clip is on the clipboard, press {shortcut} to paste"
                     );
                     return Ok(());
                 }
             }
         }
         if let Some(portal) = &mut self.portal
-            && let Err(e) = portal.paste()
+            && let Err(e) = portal.paste(mode)
         {
             eprintln!(
-                "clipvault: could not send Ctrl+V ({e}); \
-                 the clip is on the clipboard, press Ctrl+V to paste"
+                "clipvault: could not send {shortcut} ({e}); \
+                 the clip is on the clipboard, press {shortcut} to paste"
             );
         }
         Ok(())
@@ -375,8 +382,7 @@ impl Offer {
 
 struct ActiveSource {
     source: Source,
-    mime: String,
-    data: Arc<[u8]>,
+    formats: Arc<[(String, Vec<u8>)]>,
 }
 
 struct WaylandState {
@@ -388,6 +394,7 @@ struct WaylandState {
     device: Option<Device>,
     offers: HashMap<ObjectId, (Offer, Vec<String>)>,
     active_source: Option<ActiveSource>,
+    expect_self_selection: bool,
     events_tx: Option<Sender<Event>>,
     generation: Arc<AtomicU64>,
     io_timeout: Duration,
@@ -404,6 +411,7 @@ impl WaylandState {
             device: None,
             offers: HashMap::new(),
             active_source: None,
+            expect_self_selection: false,
             events_tx: None,
             generation: Arc::new(AtomicU64::new(0)),
             io_timeout,
@@ -434,6 +442,7 @@ impl WaylandState {
 
     fn handle_selection(&mut self, conn: &Connection, offer: Option<Offer>) {
         let Some(offer) = offer else {
+            self.expect_self_selection = false;
             return;
         };
         let offered = self
@@ -441,6 +450,11 @@ impl WaylandState {
             .remove(&offer.id())
             .map(|(_, mimes)| mimes)
             .unwrap_or_default();
+        if self.expect_self_selection && self.active_source.is_some() {
+            self.expect_self_selection = false;
+            offer.destroy();
+            return;
+        }
         let Some(tx) = self.events_tx.clone() else {
             offer.destroy();
             return;
@@ -503,18 +517,18 @@ impl WaylandState {
         if &active.source.id() != source_id {
             return;
         }
-        let allowed = match active.mime.as_str() {
-            TEXT_MIME => TEXT_OFFERED.contains(&mime),
-            PNG_MIME => mime == PNG_MIME,
-            _ => false,
+        let target_mime = if TEXT_OFFERED.contains(&mime) {
+            TEXT_MIME
+        } else {
+            mime
         };
-        if !allowed {
+        let Some(idx) = active.formats.iter().position(|(m, _)| m == target_mime) else {
             return;
-        }
-        let data = Arc::clone(&active.data);
+        };
+        let formats = Arc::clone(&active.formats);
         let timeout = self.io_timeout;
         thread::spawn(move || {
-            let _ = write_pipe_bounded(fd, &data, timeout);
+            let _ = write_pipe_bounded(fd, &formats[idx].1, timeout);
         });
     }
 
@@ -526,6 +540,7 @@ impl WaylandState {
             .is_some_and(|a| a.source.id() == source.id())
         {
             self.active_source = None;
+            self.expect_self_selection = false;
         }
     }
 }
@@ -592,12 +607,12 @@ fn handle_commands(
                 state.events_tx = Some(tx);
                 let _ = ready.send(());
             }
-            Ok(Command::Write { mime, data, reply }) => {
-                let res = set_wayland_selection(conn, state, &qh, mime, data);
+            Ok(Command::Write { formats, reply }) => {
+                let res = set_wayland_selection(conn, state, &qh, formats);
                 let _ = reply.send(res);
             }
-            Ok(Command::Paste { reply }) => {
-                let res = send_virtual_ctrl_v(event_queue, state, &qh);
+            Ok(Command::Paste { mode, reply }) => {
+                let res = send_virtual_paste(event_queue, state, &qh, mode);
                 let _ = reply.send(res);
             }
             Err(mpsc::TryRecvError::Empty) => return true,
@@ -610,8 +625,7 @@ fn set_wayland_selection(
     conn: &Connection,
     state: &mut WaylandState,
     qh: &QueueHandle<WaylandState>,
-    mime: String,
-    data: Vec<u8>,
+    formats: Vec<(String, Vec<u8>)>,
 ) -> Result<()> {
     let manager = state
         .manager
@@ -625,27 +639,30 @@ fn set_wayland_selection(
         prev.source.destroy();
     }
     let source = manager.create_data_source(qh);
-    if mime == TEXT_MIME {
-        for &offered in TEXT_OFFERED {
-            source.offer(offered);
+    for (mime, _) in &formats {
+        if mime == TEXT_MIME {
+            for &offered in TEXT_OFFERED {
+                source.offer(offered);
+            }
+        } else {
+            source.offer(mime);
         }
-    } else {
-        source.offer(&mime);
     }
     device.set_selection(Some(&source));
     state.active_source = Some(ActiveSource {
         source,
-        mime,
-        data: Arc::from(data),
+        formats: Arc::from(formats),
     });
+    state.expect_self_selection = true;
     conn.flush()?;
     Ok(())
 }
 
-fn send_virtual_ctrl_v(
+fn send_virtual_paste(
     event_queue: &mut EventQueue<WaylandState>,
     state: &mut WaylandState,
     qh: &QueueHandle<WaylandState>,
+    mode: PasteMode,
 ) -> Result<bool> {
     let Some(vk_manager) = &state.vk_manager else {
         return Ok(false);
@@ -659,12 +676,26 @@ fn send_virtual_ctrl_v(
         keymap_file.as_fd(),
         VIRTUAL_KEYMAP.len() as u32,
     );
-    vk.key(1, KEY_LEFTCTRL, KEY_PRESSED);
-    vk.modifiers(MOD_CONTROL, 0, 0, 0);
-    vk.key(2, KEY_V, KEY_PRESSED);
-    vk.key(3, KEY_V, KEY_RELEASED);
-    vk.key(4, KEY_LEFTCTRL, KEY_RELEASED);
-    vk.modifiers(0, 0, 0, 0);
+    match mode {
+        PasteMode::Standard => {
+            vk.key(1, KEY_LEFTCTRL, KEY_PRESSED);
+            vk.modifiers(MOD_CONTROL, 0, 0, 0);
+            vk.key(2, KEY_V, KEY_PRESSED);
+            vk.key(3, KEY_V, KEY_RELEASED);
+            vk.key(4, KEY_LEFTCTRL, KEY_RELEASED);
+            vk.modifiers(0, 0, 0, 0);
+        }
+        PasteMode::Terminal => {
+            vk.key(1, KEY_LEFTCTRL, KEY_PRESSED);
+            vk.key(2, KEY_LEFTSHIFT, KEY_PRESSED);
+            vk.modifiers(MOD_CONTROL | MOD_SHIFT, 0, 0, 0);
+            vk.key(3, KEY_V, KEY_PRESSED);
+            vk.key(4, KEY_V, KEY_RELEASED);
+            vk.key(5, KEY_LEFTSHIFT, KEY_RELEASED);
+            vk.key(6, KEY_LEFTCTRL, KEY_RELEASED);
+            vk.modifiers(0, 0, 0, 0);
+        }
+    }
     vk.destroy();
     event_queue.roundtrip(state)?;
     Ok(true)
@@ -917,18 +948,29 @@ impl PortalPaster {
         }
     }
 
-    fn paste(&mut self) -> Result<()> {
+    fn paste(&mut self, mode: PasteMode) -> Result<()> {
         if self.session.is_none() {
             self.session = Some(self.open_session()?);
         }
         let session = self.session.as_ref().unwrap();
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        for (keysym, state) in [
-            (XK_CONTROL_L, KEY_PRESSED),
-            (XK_V, KEY_PRESSED),
-            (XK_V, KEY_RELEASED),
-            (XK_CONTROL_L, KEY_RELEASED),
-        ] {
+        let keys: &[(i32, u32)] = match mode {
+            PasteMode::Standard => &[
+                (XK_CONTROL_L, KEY_PRESSED),
+                (XK_V, KEY_PRESSED),
+                (XK_V, KEY_RELEASED),
+                (XK_CONTROL_L, KEY_RELEASED),
+            ],
+            PasteMode::Terminal => &[
+                (XK_CONTROL_L, KEY_PRESSED),
+                (XK_SHIFT_L, KEY_PRESSED),
+                (XK_V, KEY_PRESSED),
+                (XK_V, KEY_RELEASED),
+                (XK_SHIFT_L, KEY_RELEASED),
+                (XK_CONTROL_L, KEY_RELEASED),
+            ],
+        };
+        for &(keysym, state) in keys {
             self.conn.call_method(
                 self.bus_name,
                 PORTAL_PATH,
@@ -1174,7 +1216,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::SENSITIVE_HINT;
+    use crate::{HTML_MIME, PNG_MIME, SENSITIVE_HINT};
 
     const TEST_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -1205,6 +1247,7 @@ mod tests {
         ext_devices: Vec<ServerExtDevice>,
         zwlr_devices: Vec<ServerZwlrDevice>,
         offer_payloads: HashMap<ServerObjectId, HashMap<String, OfferBehavior>>,
+        source_mimes: HashMap<ServerObjectId, Vec<String>>,
         held_pipes: Vec<File>,
         ext_source: Option<ServerExtSource>,
         zwlr_source: Option<ServerZwlrSource>,
@@ -1298,6 +1341,7 @@ mod tests {
             ext_devices: Vec::new(),
             zwlr_devices: Vec::new(),
             offer_payloads: HashMap::new(),
+            source_mimes: HashMap::new(),
             held_pipes: Vec::new(),
             ext_source: None,
             zwlr_source: None,
@@ -1336,6 +1380,9 @@ mod tests {
         let dh = display.handle();
         match cmd {
             ServerCommand::AnnounceExt(formats) => {
+                if let Some(prev) = state.ext_source.take() {
+                    prev.cancelled();
+                }
                 let Some(device) = state.ext_devices.last().cloned() else {
                     return;
                 };
@@ -1353,6 +1400,9 @@ mod tests {
                 device.selection(Some(&offer));
             }
             ServerCommand::AnnounceZwlr(formats) => {
+                if let Some(prev) = state.zwlr_source.take() {
+                    prev.cancelled();
+                }
                 let Some(device) = state.zwlr_devices.last().cloned() else {
                     return;
                 };
@@ -1456,14 +1506,31 @@ mod tests {
     impl ServerDispatch<ServerExtDevice, ()> for ServerState {
         fn request(
             state: &mut Self,
-            _client: &Client,
-            _resource: &ServerExtDevice,
+            client: &Client,
+            device: &ServerExtDevice,
             request: ExtDeviceReq,
             _data: &(),
-            _dh: &DisplayHandle,
+            dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
             if let ExtDeviceReq::SetSelection { source } = request {
+                if let Some(prev) = state.ext_source.take() {
+                    prev.cancelled();
+                }
+                if let Some(src) = &source {
+                    let offer: ServerExtOffer = client
+                        .create_resource::<ServerExtOffer, (), ServerState>(dh, 1, ())
+                        .unwrap();
+                    device.data_offer(&offer);
+                    if let Some(mimes) = state.source_mimes.get(&src.id()) {
+                        for mime in mimes {
+                            offer.offer(mime.clone());
+                        }
+                    }
+                    device.selection(Some(&offer));
+                } else {
+                    device.selection(None);
+                }
                 state.ext_source = source;
             }
         }
@@ -1500,14 +1567,21 @@ mod tests {
 
     impl ServerDispatch<ServerExtSource, ()> for ServerState {
         fn request(
-            _state: &mut Self,
+            state: &mut Self,
             _client: &Client,
-            _resource: &ServerExtSource,
-            _request: ExtSourceReq,
+            resource: &ServerExtSource,
+            request: ExtSourceReq,
             _data: &(),
             _dh: &DisplayHandle,
             _data_init: &mut DataInit<'_, Self>,
         ) {
+            if let ExtSourceReq::Offer { mime_type } = request {
+                state
+                    .source_mimes
+                    .entry(resource.id())
+                    .or_default()
+                    .push(mime_type);
+            }
         }
     }
 
@@ -1660,7 +1734,10 @@ mod tests {
 
     type PortalOutcome = (usize, Vec<(i32, u32)>);
 
-    fn spawn_mock_portal(response_code: u32) -> (PortalPaster, Receiver<PortalOutcome>) {
+    fn spawn_mock_portal(
+        response_code: u32,
+        expected_key_events: usize,
+    ) -> (PortalPaster, Receiver<PortalOutcome>) {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -1719,7 +1796,7 @@ mod tests {
                         ) = msg.body().deserialize().unwrap();
                         recorded_keys.push((keysym, state));
                         conn.reply(&hdr, &()).unwrap();
-                        if recorded_keys.len() == 8 {
+                        if recorded_keys.len() == expected_key_events {
                             let _ = done_tx.send((created_sessions, recorded_keys));
                             break;
                         }
@@ -1784,8 +1861,10 @@ mod tests {
         let mut writer = DataControl::connect_with_timeout(writer_conn, IO_TIMEOUT).unwrap();
         let (tx, rx) = mpsc::channel();
         watcher.watch(tx).unwrap();
-        writer.write(TEXT_MIME, payload).unwrap();
-        writer.paste().unwrap();
+        writer
+            .write(&[(TEXT_MIME.to_owned(), payload.to_vec())])
+            .unwrap();
+        writer.paste(PasteMode::Standard).unwrap();
         let formats = next_clip(&rx);
         let _ = sway.kill();
         let _ = sway.wait();
@@ -1937,9 +2016,42 @@ mod tests {
         });
         let mut backend = DataControl::connect_with_timeout(conn, TEST_TIMEOUT).unwrap();
 
-        backend.write(TEXT_MIME, b"pasted back").unwrap();
+        backend
+            .write(&[
+                (TEXT_MIME.to_owned(), b"pasted back".to_vec()),
+                (HTML_MIME.to_owned(), b"<b>pasted back</b>".to_vec()),
+            ])
+            .unwrap();
 
-        assert_eq!(compositor.read_selection("UTF8_STRING"), b"pasted back");
+        assert_eq!(
+            (
+                compositor.read_selection("UTF8_STRING"),
+                compositor.read_selection(HTML_MIME),
+            ),
+            (b"pasted back".to_vec(), b"<b>pasted back</b>".to_vec())
+        );
+    }
+
+    #[test]
+    fn write_suppresses_self_capture_while_still_capturing_next_external_copy() {
+        let (mut compositor, conn) = TestCompositor::start(CompositorConfig {
+            ext: true,
+            zwlr: false,
+            virtual_keyboard: false,
+        });
+        let mut backend = DataControl::connect_with_timeout(conn, TEST_TIMEOUT).unwrap();
+        let (tx, rx) = mpsc::channel();
+        backend.watch(tx).unwrap();
+
+        backend
+            .write(&[(TEXT_MIME.to_owned(), b"recalled clip".to_vec())])
+            .unwrap();
+        compositor.offer_ext(&[(TEXT_MIME, b"external copy")]);
+
+        assert_eq!(
+            next_clip(&rx),
+            vec![(TEXT_MIME.to_owned(), b"external copy".to_vec())]
+        );
     }
 
     #[test]
@@ -1951,7 +2063,7 @@ mod tests {
         });
         let mut backend = DataControl::connect_with_timeout(conn, TEST_TIMEOUT).unwrap();
 
-        backend.paste().unwrap();
+        backend.paste(PasteMode::Standard).unwrap();
 
         assert_eq!(
             compositor.key_events(),
@@ -1965,11 +2077,35 @@ mod tests {
     }
 
     #[test]
-    fn portal_paster_opens_a_session_once_and_sends_ctrl_v_keysyms() {
-        let (mut portal, done_rx) = spawn_mock_portal(0);
+    fn paste_sends_ctrl_shift_v_for_terminal_mode_through_the_virtual_keyboard() {
+        let (mut compositor, conn) = TestCompositor::start(CompositorConfig {
+            ext: true,
+            zwlr: false,
+            virtual_keyboard: true,
+        });
+        let mut backend = DataControl::connect_with_timeout(conn, TEST_TIMEOUT).unwrap();
 
-        portal.paste().unwrap();
-        portal.paste().unwrap();
+        backend.paste(PasteMode::Terminal).unwrap();
+
+        assert_eq!(
+            compositor.key_events(),
+            vec![
+                (KEY_LEFTCTRL, KEY_PRESSED),
+                (KEY_LEFTSHIFT, KEY_PRESSED),
+                (KEY_V, KEY_PRESSED),
+                (KEY_V, KEY_RELEASED),
+                (KEY_LEFTSHIFT, KEY_RELEASED),
+                (KEY_LEFTCTRL, KEY_RELEASED),
+            ]
+        );
+    }
+
+    #[test]
+    fn portal_paster_opens_a_session_once_and_sends_ctrl_v_keysyms() {
+        let (mut portal, done_rx) = spawn_mock_portal(0, 8);
+
+        portal.paste(PasteMode::Standard).unwrap();
+        portal.paste(PasteMode::Standard).unwrap();
 
         assert_eq!(
             done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1990,10 +2126,32 @@ mod tests {
     }
 
     #[test]
-    fn portal_paster_reports_an_error_when_the_user_denies_permission() {
-        let (mut portal, _done_rx) = spawn_mock_portal(1);
+    fn portal_paster_sends_ctrl_shift_v_keysyms_for_terminal_mode() {
+        let (mut portal, done_rx) = spawn_mock_portal(0, 6);
 
-        let result = portal.paste();
+        portal.paste(PasteMode::Terminal).unwrap();
+
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (
+                1,
+                vec![
+                    (XK_CONTROL_L, KEY_PRESSED),
+                    (XK_SHIFT_L, KEY_PRESSED),
+                    (XK_V, KEY_PRESSED),
+                    (XK_V, KEY_RELEASED),
+                    (XK_SHIFT_L, KEY_RELEASED),
+                    (XK_CONTROL_L, KEY_RELEASED),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn portal_paster_reports_an_error_when_the_user_denies_permission() {
+        let (mut portal, _done_rx) = spawn_mock_portal(1, 4);
+
+        let result = portal.paste(PasteMode::Standard);
 
         assert!(result.is_err());
     }

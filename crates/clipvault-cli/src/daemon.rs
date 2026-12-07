@@ -4,10 +4,8 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clipvault_capture::{ClipboardBackend, Event};
-use clipvault_core::{
-    Added, ClipId, Format, Limits, NewClip, Outcome, PNG_MIME, Store, TEXT_MIME, capture,
-};
+use clipvault_capture::{ClipboardBackend, Event, PasteMode, WRITABLE_MIMES};
+use clipvault_core::{Added, ClipId, Format, NewClip, Outcome, Store, capture};
 
 use crate::Result;
 
@@ -25,6 +23,7 @@ struct State {
 }
 
 pub fn run(store: &mut Store) -> Result<()> {
+    apply_startup_settings(store)?;
     let mut backend = clipvault_capture::detect()?;
     let (tx, events) = mpsc::channel();
     backend.watch(tx)?;
@@ -54,6 +53,13 @@ pub fn run(store: &mut Store) -> Result<()> {
     Err("the clipboard backend stopped".into())
 }
 
+fn apply_startup_settings(store: &mut Store) -> Result<()> {
+    if store.settings()?.clear_on_startup {
+        store.clear_unpinned()?;
+    }
+    Ok(())
+}
+
 fn handle(
     store: &mut Store,
     backend: &mut dyn ClipboardBackend,
@@ -77,7 +83,7 @@ fn handle(
             };
             Ok(())
         }
-        Event::PasteRequested => paste_previous(store, backend, state.current),
+        Event::PasteRequested => paste_previous(store, backend, now, state),
     }
 }
 
@@ -90,7 +96,8 @@ fn prune_if_due(store: &mut Store, now: i64, state: &mut State) -> Result<()> {
         return Ok(());
     }
     state.last_prune = Some(now);
-    store.prune(&Limits::default(), now)?;
+    let limits = store.settings()?.limits();
+    store.prune(&limits, now)?;
     Ok(())
 }
 
@@ -100,23 +107,27 @@ fn prune_if_due(store: &mut Store, now: i64, state: &mut State) -> Result<()> {
 fn paste_previous(
     store: &mut Store,
     backend: &mut dyn ClipboardBackend,
-    current: Option<ClipId>,
+    now: i64,
+    state: &mut State,
 ) -> Result<()> {
     let previous = store
         .recent(2)?
         .into_iter()
-        .find(|clip| Some(clip.id) != current);
+        .find(|clip| Some(clip.id) != state.current);
     let Some(previous) = previous else {
         return Ok(());
     };
-    let formats = store.formats(previous.id)?;
-    // Backends write one format; an image clip pastes as the image.
-    let chosen = [PNG_MIME, TEXT_MIME]
+    let writable: Vec<(String, Vec<u8>)> = store
+        .recall_formats(previous.id, false)?
         .into_iter()
-        .find_map(|mime| formats.iter().find(|f| f.mime == mime));
-    if let Some(format) = chosen {
-        backend.write(&format.mime, &format.data)?;
-        backend.paste()?;
+        .filter(|f| WRITABLE_MIMES.contains(&f.mime.as_str()))
+        .map(|f| (f.mime, f.data))
+        .collect();
+    if !writable.is_empty() {
+        backend.write(&writable)?;
+        store.record_recall(previous.id, now)?;
+        state.current = Some(previous.id);
+        backend.paste(PasteMode::Standard)?;
     }
     Ok(())
 }
@@ -132,7 +143,8 @@ fn now_ms() -> i64 {
 mod tests {
     use std::sync::mpsc::Sender;
 
-    use clipvault_capture::RawClip;
+    use clipvault_capture::{HTML_MIME, RawClip};
+    use clipvault_core::{PNG_MIME, Settings, TEXT_MIME};
     use tempfile::TempDir;
 
     use super::*;
@@ -142,8 +154,8 @@ mod tests {
     /// Records what the daemon asks of the clipboard instead of touching a real one.
     #[derive(Default)]
     struct FakeBackend {
-        written: Vec<(String, Vec<u8>)>,
-        pastes: usize,
+        written: Vec<Vec<(String, Vec<u8>)>>,
+        pastes: Vec<PasteMode>,
     }
 
     impl ClipboardBackend for FakeBackend {
@@ -151,13 +163,13 @@ mod tests {
             Ok(())
         }
 
-        fn write(&mut self, mime: &str, data: &[u8]) -> clipvault_capture::Result<()> {
-            self.written.push((mime.to_owned(), data.to_vec()));
+        fn write(&mut self, formats: &[(String, Vec<u8>)]) -> clipvault_capture::Result<()> {
+            self.written.push(formats.to_vec());
             Ok(())
         }
 
-        fn paste(&mut self) -> clipvault_capture::Result<()> {
-            self.pastes += 1;
+        fn paste(&mut self, mode: PasteMode) -> clipvault_capture::Result<()> {
+            self.pastes.push(mode);
             Ok(())
         }
     }
@@ -212,11 +224,27 @@ mod tests {
             }));
         }
 
+        fn copy_formats(&mut self, formats: &[(&str, &[u8])]) {
+            self.send(Event::Clip(RawClip {
+                formats: formats
+                    .iter()
+                    .map(|(m, d)| ((*m).to_owned(), d.to_vec()))
+                    .collect(),
+                source_app: None,
+            }));
+        }
+
         fn written_text(&self) -> Vec<&[u8]> {
             self.backend
                 .written
                 .iter()
-                .map(|(_, data)| data.as_slice())
+                .filter_map(|formats| {
+                    formats
+                        .iter()
+                        .find(|(m, _)| m == TEXT_MIME)
+                        .or_else(|| formats.first())
+                        .map(|(_, data)| data.as_slice())
+                })
                 .collect()
         }
     }
@@ -249,7 +277,7 @@ mod tests {
 
         daemon.send(Event::PasteRequested);
 
-        assert_eq!(daemon.backend.pastes, 1);
+        assert_eq!(daemon.backend.pastes, vec![PasteMode::Standard]);
     }
 
     #[test]
@@ -297,7 +325,85 @@ mod tests {
 
         daemon.send(Event::PasteRequested);
 
-        assert_eq!(daemon.backend.written[0].0, PNG_MIME);
+        assert_eq!(daemon.backend.written[0][0].0, PNG_MIME);
+    }
+
+    #[test]
+    fn the_shortcut_writes_all_stored_formats_on_recall() {
+        let mut daemon = Daemon::new();
+        daemon.copy_formats(&[(TEXT_MIME, b"rich"), (HTML_MIME, b"<b>rich</b>")]);
+        daemon.copy(TEXT_MIME, b"later");
+
+        daemon.send(Event::PasteRequested);
+
+        assert_eq!(
+            daemon.backend.written[0],
+            vec![
+                (TEXT_MIME.to_owned(), b"rich".to_vec()),
+                (HTML_MIME.to_owned(), b"<b>rich</b>".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shortcut_records_recall_on_the_recalled_clip() {
+        let mut daemon = Daemon::new();
+        daemon.copy(TEXT_MIME, b"first");
+        daemon.copy(TEXT_MIME, b"second");
+
+        daemon.send(Event::PasteRequested);
+
+        let top = daemon.store.recent(1).unwrap().remove(0);
+        assert_eq!((top.preview.as_str(), top.use_count), ("first", 1));
+    }
+
+    #[test]
+    fn startup_clears_unpinned_clips_when_clear_on_startup_is_enabled() {
+        let mut daemon = Daemon::new();
+        daemon.copy(TEXT_MIME, b"pinned");
+        let pinned_id = daemon.store.recent(1).unwrap()[0].id;
+        daemon.store.set_pinned(pinned_id, true).unwrap();
+        daemon.copy(TEXT_MIME, b"unpinned");
+        let settings = Settings {
+            clear_on_startup: true,
+            ..Settings::default()
+        };
+        daemon.store.save_settings(&settings, 10).unwrap();
+
+        apply_startup_settings(&mut daemon.store).unwrap();
+
+        let kept: Vec<String> = daemon
+            .store
+            .recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.preview)
+            .collect();
+        assert_eq!(kept, vec!["pinned"]);
+    }
+
+    #[test]
+    fn pruning_uses_retention_limits_saved_in_settings() {
+        let mut daemon = Daemon::new();
+        let settings = Settings {
+            max_items: 2,
+            ..Settings::default()
+        };
+        daemon.store.save_settings(&settings, 0).unwrap();
+        daemon.copy(TEXT_MIME, b"one");
+        daemon.copy(TEXT_MIME, b"two");
+        daemon.copy(TEXT_MIME, b"three");
+
+        prune_if_due(&mut daemon.store, 120_000, &mut daemon.state).unwrap();
+
+        let kept: Vec<String> = daemon
+            .store
+            .recent(10)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.preview)
+            .collect();
+        assert_eq!(kept, vec!["three", "two"]);
     }
 
     #[test]

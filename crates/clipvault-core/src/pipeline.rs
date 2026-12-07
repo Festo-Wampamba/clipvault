@@ -44,6 +44,11 @@ const BUILT_IN_EXCLUDED_APPS: &[&str] = &[
     "com.1password.1password",
 ];
 
+/// Built-in password-manager identifiers whose copies are always skipped.
+pub fn built_in_excluded_apps() -> &'static [&'static str] {
+    BUILT_IN_EXCLUDED_APPS
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Stored(Added),

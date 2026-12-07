@@ -26,8 +26,9 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::{
-    ClipboardBackend, Error, Event, IMAGE_SOURCES, MAX_FORMAT_BYTES, OTHER_FORWARDED, PNG_MIME,
+    ClipboardBackend, Error, Event, IMAGE_SOURCES, MAX_FORMAT_BYTES, OTHER_FORWARDED, PasteMode,
     RawClip, Result, SENSITIVE_HINT, TEXT_MIME, TEXT_OFFERED, TEXT_SOURCES, select_formats,
+    validate_write_formats,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,8 +61,7 @@ const HELD_MODIFIER_KEYSYMS: &[u32] = &[
 
 enum OwnerCommand {
     Write {
-        mime: String,
-        data: Vec<u8>,
+        formats: Vec<(String, Vec<u8>)>,
         reply: Sender<Result<()>>,
     },
 }
@@ -150,18 +150,12 @@ impl ClipboardBackend for X11 {
         Ok(())
     }
 
-    fn write(&mut self, mime: &str, data: &[u8]) -> Result<()> {
-        if mime != TEXT_MIME && mime != PNG_MIME {
-            return Err(format!("unsupported clipboard format {mime}").into());
-        }
-        if data.len() > MAX_FORMAT_BYTES {
-            return Err(format!("clip larger than {MAX_FORMAT_BYTES} bytes").into());
-        }
+    fn write(&mut self, formats: &[(String, Vec<u8>)]) -> Result<()> {
+        validate_write_formats(formats)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.owner_tx
             .send(OwnerCommand::Write {
-                mime: mime.to_owned(),
-                data: data.to_vec(),
+                formats: formats.to_vec(),
                 reply: reply_tx,
             })
             .map_err(|_| "the X11 selection owner thread stopped")?;
@@ -171,7 +165,7 @@ impl ClipboardBackend for X11 {
             .map_err(|_| Error::from("the X11 selection owner thread stopped"))?
     }
 
-    fn paste(&mut self) -> Result<()> {
+    fn paste(&mut self, mode: PasteMode) -> Result<()> {
         let keymap = KeycodeMap::query(&self.conn)?;
         if !wait_for_modifiers_released(&self.conn, &keymap)? {
             eprintln!(
@@ -185,12 +179,28 @@ impl ClipboardBackend for X11 {
         let v = keymap
             .keycode_for(XK_V)
             .ok_or("X11 keymap has no keycode for 'v'")?;
-        for (event_type, keycode) in [
-            (KEY_PRESS_EVENT, ctrl),
-            (KEY_PRESS_EVENT, v),
-            (KEY_RELEASE_EVENT, v),
-            (KEY_RELEASE_EVENT, ctrl),
-        ] {
+        let events: Vec<(u8, u8)> = match mode {
+            PasteMode::Standard => vec![
+                (KEY_PRESS_EVENT, ctrl),
+                (KEY_PRESS_EVENT, v),
+                (KEY_RELEASE_EVENT, v),
+                (KEY_RELEASE_EVENT, ctrl),
+            ],
+            PasteMode::Terminal => {
+                let shift = keymap
+                    .keycode_for(XK_SHIFT_L)
+                    .ok_or("X11 keymap has no keycode for Shift_L")?;
+                vec![
+                    (KEY_PRESS_EVENT, ctrl),
+                    (KEY_PRESS_EVENT, shift),
+                    (KEY_PRESS_EVENT, v),
+                    (KEY_RELEASE_EVENT, v),
+                    (KEY_RELEASE_EVENT, shift),
+                    (KEY_RELEASE_EVENT, ctrl),
+                ]
+            }
+        };
+        for (event_type, keycode) in events {
             self.conn.xtest_fake_input(
                 event_type,
                 keycode,
@@ -349,9 +359,10 @@ fn run_watch_loop(
                 notify.owner
             }
         };
-        let source_app = (selection_owner != owner_win)
-            .then(|| source_app_of(&conn, selection_owner))
-            .flatten();
+        if selection_owner == owner_win {
+            continue;
+        }
+        let source_app = source_app_of(&conn, selection_owner);
         match read_selection(&conn, win, &atoms, &mut prop_slot, source_app, timeout) {
             Ok(ReadStep::Done(Some(clip))) => {
                 if tx.send(Event::Clip(clip)).is_err() {
@@ -614,15 +625,15 @@ fn wait_event_until(
 }
 
 struct OwnedClip {
-    mime: String,
-    data: Arc<[u8]>,
+    formats: Arc<[(String, Vec<u8>)]>,
 }
 
 struct IncrSend {
     requestor: Window,
     property: Atom,
     target: Atom,
-    data: Arc<[u8]>,
+    formats: Arc<[(String, Vec<u8>)]>,
+    format_idx: usize,
     offset: usize,
     started_at: Instant,
 }
@@ -666,8 +677,8 @@ fn run_owner_loop(
             drain_file(&mut wake_rx);
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    OwnerCommand::Write { mime, data, reply } => {
-                        let res = set_x11_owner(&conn, win, &atoms, &mut current, mime, data);
+                    OwnerCommand::Write { formats, reply } => {
+                        let res = set_x11_owner(&conn, win, &atoms, &mut current, formats);
                         let _ = reply.send(res);
                     }
                 }
@@ -681,8 +692,7 @@ fn set_x11_owner(
     win: Window,
     atoms: &Atoms,
     current: &mut Option<OwnedClip>,
-    mime: String,
-    data: Vec<u8>,
+    formats: Vec<(String, Vec<u8>)>,
 ) -> Result<()> {
     conn.set_selection_owner(win, atoms.clipboard, x11rb::CURRENT_TIME)?;
     let owner = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
@@ -690,8 +700,7 @@ fn set_x11_owner(
         return Err("could not take ownership of the X11 CLIPBOARD selection".into());
     }
     *current = Some(OwnedClip {
-        mime,
-        data: Arc::from(data),
+        formats: Arc::from(formats),
     });
     Ok(())
 }
@@ -735,7 +744,7 @@ fn handle_owner_event(
                 .position(|t| t.requestor == ev.window && t.property == ev.atom)
             {
                 let transfer = &mut transfers[idx];
-                let remaining = &transfer.data[transfer.offset..];
+                let remaining = &transfer.formats[transfer.format_idx].1[transfer.offset..];
                 let chunk_len = remaining.len().min(INCR_CHUNK_BYTES);
                 let _ = conn.change_property8(
                     PropMode::REPLACE,
@@ -768,10 +777,9 @@ fn answer_selection_request(
     req: &SelectionRequestEvent,
     prop: Atom,
 ) -> Result<()> {
-    let offered_atoms = offered_atoms_for(atoms, &clip.mime);
     if req.target == atoms.targets {
         let mut all = vec![atoms.targets, atoms.timestamp, atoms.multiple];
-        all.extend_from_slice(&offered_atoms);
+        all.extend(offered_atoms_for(atoms, &clip.formats));
         conn.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &all)?;
         return Ok(());
     }
@@ -785,15 +793,10 @@ fn answer_selection_request(
         )?;
         return Ok(());
     }
-    if offered_atoms.contains(&req.target) {
-        if clip.data.len() <= INCR_CHUNK_BYTES {
-            conn.change_property8(
-                PropMode::REPLACE,
-                req.requestor,
-                prop,
-                req.target,
-                &clip.data,
-            )?;
+    if let Some(format_idx) = format_index_for_target(atoms, &clip.formats, req.target) {
+        let data = &clip.formats[format_idx].1;
+        if data.len() <= INCR_CHUNK_BYTES {
+            conn.change_property8(PropMode::REPLACE, req.requestor, prop, req.target, data)?;
         } else {
             transfers.retain(|t| t.started_at.elapsed() < IO_TIMEOUT);
             if transfers.len() >= MAX_INCR_TRANSFERS {
@@ -808,13 +811,14 @@ fn answer_selection_request(
                 req.requestor,
                 prop,
                 atoms.incr,
-                &[clip.data.len() as u32],
+                &[data.len() as u32],
             )?;
             transfers.push(IncrSend {
                 requestor: req.requestor,
                 property: prop,
                 target: req.target,
-                data: Arc::clone(&clip.data),
+                formats: Arc::clone(&clip.formats),
+                format_idx,
                 offset: 0,
                 started_at: Instant::now(),
             });
@@ -824,15 +828,38 @@ fn answer_selection_request(
     Err("unsupported target".into())
 }
 
-fn offered_atoms_for(atoms: &Atoms, mime: &str) -> Vec<Atom> {
-    match mime {
-        TEXT_MIME => TEXT_OFFERED
-            .iter()
-            .filter_map(|name| atoms.atom_for(name))
-            .collect(),
-        PNG_MIME => atoms.atom_for(PNG_MIME).into_iter().collect(),
-        _ => Vec::new(),
+fn offered_atoms_for(atoms: &Atoms, formats: &[(String, Vec<u8>)]) -> Vec<Atom> {
+    let mut offered = Vec::new();
+    for (mime, _) in formats {
+        if mime == TEXT_MIME {
+            for name in TEXT_OFFERED {
+                if let Some(atom) = atoms.atom_for(name)
+                    && !offered.contains(&atom)
+                {
+                    offered.push(atom);
+                }
+            }
+        } else if let Some(atom) = atoms.atom_for(mime)
+            && !offered.contains(&atom)
+        {
+            offered.push(atom);
+        }
     }
+    offered
+}
+
+fn format_index_for_target(
+    atoms: &Atoms,
+    formats: &[(String, Vec<u8>)],
+    target: Atom,
+) -> Option<usize> {
+    let target_name = atoms.name_of(target)?;
+    let canonical = if TEXT_OFFERED.contains(&target_name) {
+        TEXT_MIME
+    } else {
+        target_name
+    };
+    formats.iter().position(|(m, _)| m == canonical)
 }
 
 struct KeycodeMap {
@@ -914,6 +941,7 @@ mod tests {
     use x11rb::protocol::xproto::InputFocus;
 
     use super::*;
+    use crate::{HTML_MIME, PNG_MIME};
 
     static NEXT_DISPLAY: AtomicU32 = AtomicU32::new(115);
 
@@ -973,7 +1001,7 @@ mod tests {
         conn
     }
 
-    fn focused_key_window(display: &str) -> (RustConnection, u8, u8) {
+    fn focused_key_window(display: &str) -> (RustConnection, u8, u8, u8) {
         let (conn, screen_num) = x11rb::connect(Some(display)).unwrap();
         let screen = &conn.setup().roots[screen_num];
         let win = conn.generate_id().unwrap();
@@ -997,8 +1025,9 @@ mod tests {
         conn.sync().unwrap();
         let keymap = KeycodeMap::query(&conn).unwrap();
         let ctrl = keymap.keycode_for(XK_CONTROL_L).unwrap();
+        let shift = keymap.keycode_for(XK_SHIFT_L).unwrap();
         let v = keymap.keycode_for(XK_V).unwrap();
-        (conn, ctrl, v)
+        (conn, ctrl, shift, v)
     }
 
     fn drain_key_events(conn: &RustConnection) -> Vec<(u8, u8)> {
@@ -1193,23 +1222,61 @@ mod tests {
     #[test]
     fn write_and_watch_round_trip_large_payloads_via_incr() {
         let xvfb = XvfbServer::start();
-        let mut backend = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
+        let mut watcher = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
+        let mut writer = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
         let (tx, rx) = mpsc::channel();
-        backend.watch(tx).unwrap();
+        watcher.watch(tx).unwrap();
         let large_png = vec![0x42; INCR_CHUNK_BYTES * 2 + 123];
 
-        backend.write(PNG_MIME, &large_png).unwrap();
+        writer
+            .write(&[(PNG_MIME.to_owned(), large_png.clone())])
+            .unwrap();
 
         assert_eq!(next_clip(&rx), vec![(PNG_MIME.to_owned(), large_png)]);
     }
 
     #[test]
+    fn write_offers_multiple_formats_and_suppresses_self_capture() {
+        let xvfb = XvfbServer::start();
+        let mut backend = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
+        let mut observer = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
+        let (self_tx, self_rx) = mpsc::channel();
+        let (obs_tx, obs_rx) = mpsc::channel();
+        backend.watch(self_tx).unwrap();
+        observer.watch(obs_tx).unwrap();
+
+        backend
+            .write(&[
+                (TEXT_MIME.to_owned(), b"hello".to_vec()),
+                (HTML_MIME.to_owned(), b"<b>hello</b>".to_vec()),
+            ])
+            .unwrap();
+        let observed = next_clip(&obs_rx);
+        spawn_x11_owner(
+            &xvfb.display,
+            None,
+            vec![("UTF8_STRING", b"after".to_vec())],
+        );
+
+        assert_eq!(
+            (observed, next_clip(&self_rx)),
+            (
+                vec![
+                    (TEXT_MIME.to_owned(), b"hello".to_vec()),
+                    (HTML_MIME.to_owned(), b"<b>hello</b>".to_vec()),
+                ],
+                vec![(TEXT_MIME.to_owned(), b"after".to_vec())],
+            )
+        );
+    }
+
+    #[test]
     fn paste_sends_ctrl_v_through_xtest_to_the_focused_window() {
         let xvfb = XvfbServer::start();
-        let (conn, ctrl, v) = focused_key_window(&xvfb.display);
+        let (conn, ctrl, _shift, v) = focused_key_window(&xvfb.display);
         let mut backend = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
 
-        backend.paste().unwrap();
+        backend.paste(PasteMode::Standard).unwrap();
 
         assert_eq!(
             drain_key_events(&conn),
@@ -1217,6 +1284,27 @@ mod tests {
                 (KEY_PRESS_EVENT, ctrl),
                 (KEY_PRESS_EVENT, v),
                 (KEY_RELEASE_EVENT, v),
+                (KEY_RELEASE_EVENT, ctrl),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_sends_ctrl_shift_v_for_terminal_mode_through_xtest() {
+        let xvfb = XvfbServer::start();
+        let (conn, ctrl, shift, v) = focused_key_window(&xvfb.display);
+        let mut backend = X11::connect_with_timeout(Some(&xvfb.display), IO_TIMEOUT).unwrap();
+
+        backend.paste(PasteMode::Terminal).unwrap();
+
+        assert_eq!(
+            drain_key_events(&conn),
+            vec![
+                (KEY_PRESS_EVENT, ctrl),
+                (KEY_PRESS_EVENT, shift),
+                (KEY_PRESS_EVENT, v),
+                (KEY_RELEASE_EVENT, v),
+                (KEY_RELEASE_EVENT, shift),
                 (KEY_RELEASE_EVENT, ctrl),
             ]
         );
